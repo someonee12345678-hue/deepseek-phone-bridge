@@ -15,6 +15,7 @@ This is an Android app project, not the old Termux/ADB script. It embeds Android
 - Version 0.4.3 fixes output creation by converting Android's selected folder-tree URI to the root document URI required by `DocumentsContract.createDocument`.
 - Version 0.4.4 retries a native Enter key once when DeepSeek's send button click leaves the prompt in the composer.
 - Version 0.4.5 quotes the numeric tabindex selector so the send-script selector parses in WebView.
+- Version 0.4.6 refuses to start when input and output point to the same folder, and ignores `.response.txt` files during both scanning and held-request retry. This prevents the recursive reply-as-prompt loop observed during phone testing.
 
 ## Folder setup
 
