@@ -221,7 +221,7 @@ public class MainActivity extends Activity {
             "const usable=x=>visible(x)&&!x.disabled&&x.getAttribute('aria-disabled')!=='true';" +
             "const all=[...document.querySelectorAll('button,[role=button],[tabindex=\"0\"]')].filter(usable);" +
             "let send=all.find(x=>/send|submit|发送/i.test((x.getAttribute('aria-label')||'')+' '+(x.title||'')+' '+(x.innerText||'')+' '+(x.getAttribute('data-testid')||'')));" +
-            "if(!send){let n=e;for(let i=0;i<10&&n;i++,n=n.parentElement){const er=e.getBoundingClientRect();const inside=[...n.querySelectorAll('button,[role=button],[tabindex=0]')].filter(usable);if(inside.length>=2){const row=inside.filter(x=>x.getBoundingClientRect().top>=er.top-4);const picks=row.length?row:inside;picks.sort((x,y)=>y.getBoundingClientRect().right-x.getBoundingClientRect().right);send=picks[0];break;}}}" +
+            "if(!send){let n=e;for(let i=0;i<10&&n;i++,n=n.parentElement){const er=e.getBoundingClientRect();const inside=[...n.querySelectorAll('button,[role=button],[tabindex=\"0\"]')].filter(usable);if(inside.length>=2){const row=inside.filter(x=>x.getBoundingClientRect().top>=er.top-4);const picks=row.length?row:inside;picks.sort((x,y)=>y.getBoundingClientRect().right-x.getBoundingClientRect().right);send=picks[0];break;}}}" +
             "if(!send)return 'NO_SEND_BUTTON';send.focus();send.click();return 'CLICKED_SEND';})()";
         web.evaluateJavascript(script, value -> {
             if (value != null && value.contains("NO_COMPOSER")) {
