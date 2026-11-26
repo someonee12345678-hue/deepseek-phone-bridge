@@ -190,7 +190,7 @@ def git_output(repo_path: Path, *args: str, check: bool = True) -> str:
 
 def repo_slug_from_remote(repo_path: Path) -> str:
     remote = git_output(repo_path, "remote", "get-url", "origin")
-    match = re.search(r"(?:github\\.com[:/])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\\.git)?$", remote)
+    match = re.search(r"(?:github\.com[:/])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$", remote)
     if not match:
         raise BridgeError("Code target origin must be a GitHub repository URL.")
     return match.group(1)
@@ -240,7 +240,7 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
 
     pr_title = f"[Draft] {clean_title}"[:120]
     pr_body = (
-        f"Proposed code patch from DeepSeek bridge issue #{issue_number}.\\n\\n"
+        f"Proposed code patch from DeepSeek bridge issue #{issue_number}.\n\n"
         "The patch was applied on an isolated branch after validation. "
         "No chatbot-provided commands were executed and no tests were run. "
         "Review the diff before merging."
@@ -266,8 +266,8 @@ def comment_code_and_close(repo: str, issue_number: int, pr_url: str, state: dic
     marker = f"<!-- deepseek-phone-bridge-code-result:{issue_number}:{digest} -->"
     if not existing_result_marker(repo, issue_number, marker):
         body = (
-            f"Validated code patch applied on a separate branch. Draft PR for review: {pr_url}\\n\\n"
-            "No chatbot-provided commands were executed. Tests were not run.\\n\\n" + marker
+            f"Validated code patch applied on a separate branch. Draft PR for review: {pr_url}\n\n"
+            "No chatbot-provided commands were executed. Tests were not run.\n\n" + marker
         )
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
             f.write(body)
@@ -313,10 +313,10 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     if code_mode:
         prompt = (
             prompt.rstrip()
-            + "\\n\\nReturn exactly one fenced diff block marked diff, containing a standard Git unified diff. "
+            + "\n\nReturn exactly one fenced diff block marked diff, containing a standard Git unified diff. "
             "Do not include prose, shell commands, or anything outside the diff block."
         )
-    expected = prompt.rstrip() + "\\n"
+    expected = prompt.rstrip() + "\n"
     input_path = input_dir / input_name
     response_path = output_dir / output_name(input_name, expected)
     if input_path.exists():
