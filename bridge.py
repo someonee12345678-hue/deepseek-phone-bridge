@@ -355,7 +355,7 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
         except (BridgeError, OSError) as exc:
             print(f"Issue #{number}: code patch held for review: {exc}")
             return
-        comment_code_and_close(target_repo, number, pr_url, state, state_path, input_name)
+        comment_code_and_close(repo, number, pr_url, state, state_path, input_name)
     else:
         comment_and_close(repo, number, prompt, input_name, response_path, state, state_path)
 
