@@ -391,7 +391,7 @@ def main() -> int:
     try:
         identity = verify_private_repo(args.repo, args.owner)
         print(f"Authenticated as {identity}; private repo verified: {args.repo}.")
-        print("Bridge forwards issue text only. It never runs issue content as code.")
+        print("Text issues return replies; [DeepSeek-Code] issues apply validated diff data and open draft PRs. No chatbot commands are executed.")
         state = read_state(args.state)
         while True:
             try:
