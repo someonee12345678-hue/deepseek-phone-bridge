@@ -232,8 +232,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="private GitHub repo, owner/name")
     parser.add_argument("--owner", required=True, help="GitHub account allowed to submit jobs")
-    parser.add_argument("--input", type=Path, default=Path.home() / "storage/shared/code_requests")
-    parser.add_argument("--output", type=Path, default=Path.home() / "storage/shared/code_output")
+    parser.add_argument("--input", type=Path, default=Path.home() / "storage/shared/code_requests",
+                        help="shared folder for prompts; replies use this folder by default")
+    parser.add_argument("--output", type=Path, default=None,
+                        help="optional separate reply folder; defaults to --input")
     parser.add_argument("--state", type=Path, default=Path.home() / ".deepseek_phone_bridge_state.json")
     parser.add_argument("--poll", type=int, default=POLL_SECONDS_DEFAULT)
     parser.add_argument("--once", action="store_true", help="perform one poll and exit")
@@ -242,6 +244,8 @@ def main() -> int:
         parser.error("--repo must be owner/name")
     if args.poll < 5:
         parser.error("--poll must be at least 5 seconds")
+    if args.output is None:
+        args.output = args.input
     repo_owner = args.repo.split("/", 1)[0]
     if repo_owner.casefold() != args.owner.casefold():
         parser.error("--owner must match the owner portion of --repo")
