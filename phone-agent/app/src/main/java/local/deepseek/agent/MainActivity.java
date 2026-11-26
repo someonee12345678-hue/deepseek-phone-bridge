@@ -157,6 +157,10 @@ public class MainActivity extends Activity {
         if (inputTree == null || outputTree == null) {
             showStatus("Choose both folders first. Use shared storage so Termux can put prompts there."); return;
         }
+        if (sameFolder(inputTree, outputTree)) {
+            showStatus("Input and output must be different folders. Select code_requests for input and code_output for output.");
+            return;
+        }
         running = true; runButton.setText("Pause watching");
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         showStatus("Watching for .txt prompts. Keep DeepSeek signed in and this app open.");
@@ -179,7 +183,8 @@ public class MainActivity extends Activity {
     private Job findNextJob() {
         try {
             for (Document d : listDocuments(inputTree)) {
-                if (!d.name.toLowerCase(Locale.ROOT).endsWith(".txt")) continue;
+                String lowerName = d.name.toLowerCase(Locale.ROOT);
+                if (!lowerName.endsWith(".txt") || lowerName.endsWith(".response.txt")) continue;
                 String prompt = readText(d.uri);
                 if (prompt.trim().isEmpty()) continue;
                 String hash = sha256(d.name + "\n" + prompt);
@@ -331,7 +336,8 @@ public class MainActivity extends Activity {
         int count = 0;
         try {
             for (Document d : listDocuments(inputTree)) {
-                if (!d.name.toLowerCase(Locale.ROOT).endsWith(".txt")) continue;
+                String lowerName = d.name.toLowerCase(Locale.ROOT);
+                if (!lowerName.endsWith(".txt") || lowerName.endsWith(".response.txt")) continue;
                 String prompt = readText(d.uri);
                 if (prompt.trim().isEmpty()) continue;
                 String hash = sha256(d.name + "\n" + prompt);
@@ -392,6 +398,18 @@ public class MainActivity extends Activity {
                 out.write(text.getBytes(StandardCharsets.UTF_8)); out.flush();
             }
             try { DocumentsContract.deleteDocument(getContentResolver(), tmp); } catch (Exception ignored) {}
+        }
+    }
+
+    private boolean sameFolder(Uri first, Uri second) {
+        if (first == null || second == null) return false;
+        if (first.equals(second)) return true;
+        try {
+            return first.getAuthority().equals(second.getAuthority())
+                    && DocumentsContract.getTreeDocumentId(first)
+                            .equals(DocumentsContract.getTreeDocumentId(second));
+        } catch (Exception e) {
+            return false;
         }
     }
 
