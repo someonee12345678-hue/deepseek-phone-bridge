@@ -50,10 +50,11 @@ python ~/deepseek-github-bridge/bridge.py \
 ```
 
 Keep the Termux process running and leave DeepSeek Folder Agent open with
-watching enabled. The script polls every 20 seconds. It uses the existing
-folders `~/storage/shared/code_requests` and `~/storage/shared/code_output` by
-default. `--once` performs one poll and may place a matching prompt into the
-watched folder or post a ready reply.
+watching enabled. The script polls every 20 seconds. By default, it uses one
+folder, `~/storage/shared/code_requests`, for prompts and replies. Reply files
+end in `.response.txt`, which the app skips when scanning. You can pass
+`--output` to use a separate reply folder. `--once` performs one poll and may
+place a matching prompt into the watched folder or post a ready reply.
 
 ## Submit a prompt from ChatGPT
 
@@ -70,7 +71,7 @@ Write a short story about a robot named Pip finding a blue umbrella on Mars. Giv
 ```
 
 The phone poller writes `gh-issue-N.txt` to `code_requests`. The app sends it
-to DeepSeek and saves the response in `code_output`. The poller posts that
+to DeepSeek and saves the response beside the prompt in `code_requests`. The poller posts that
 response as a comment containing a unique marker, then closes the issue. It
 keeps local inputs/outputs and a private state file so interrupted polls do
 not overwrite requests or post duplicate replies.
