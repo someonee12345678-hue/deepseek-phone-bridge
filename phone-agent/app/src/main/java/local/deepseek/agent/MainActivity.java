@@ -1,0 +1,421 @@
+package local.deepseek.agent;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.view.KeyEvent;
+import android.provider.DocumentsContract;
+import android.view.View;
+import android.view.WindowManager;
+import android.webkit.WebChromeClient;
+import android.webkit.CookieManager;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.json.JSONTokener;
+
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+
+public class MainActivity extends Activity {
+    private static final int PICK_INPUT = 1;
+    private static final int PICK_OUTPUT = 2;
+    private static final long SCAN_MS = 4000;
+    private static final String PREFS = "agent_state";
+    private final Handler handler = new Handler();
+    private final Set<String> completed = new HashSet<>();
+    private WebView web;
+    private TextView status;
+    private Button runButton;
+    private Uri inputTree;
+    private Uri outputTree;
+    private boolean running = false;
+    private boolean busy = false;
+    private Job active;
+    private String baseline = "";
+    private String lastCandidate = "";
+    private int stableTicks = 0;
+    private int responseTicks = 0;
+    private boolean enterFallbackUsed = false;
+
+    private static final class Job {
+        final Uri uri;
+        final String name;
+        final String hash;
+        final String prompt;
+        Job(Uri uri, String name, String hash, String prompt) {
+            this.uri = uri; this.name = name; this.hash = hash; this.prompt = prompt;
+        }
+    }
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String in = prefs.getString("input_tree", null);
+        String out = prefs.getString("output_tree", null);
+        if (in != null) inputTree = Uri.parse(in);
+        if (out != null) outputTree = Uri.parse(out);
+        completed.addAll(prefs.getStringSet("completed", new HashSet<>()));
+        buildUi();
+        web.loadUrl("https://chat.deepseek.com");
+        showStatus("Sign in to DeepSeek in this app. Choose input and output folders, then tap Start.");
+    }
+
+    private void buildUi() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            view.setPadding(
+                insets.getSystemWindowInsetLeft(),
+                insets.getSystemWindowInsetTop(),
+                insets.getSystemWindowInsetRight(),
+                insets.getSystemWindowInsetBottom()
+            );
+            return insets;
+        });
+        LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.VERTICAL);
+        Button input = new Button(this); input.setText("Choose code_requests folder");
+        input.setOnClickListener(v -> pickTree(PICK_INPUT));
+        Button output = new Button(this); output.setText("Choose code_output folder");
+        output.setOnClickListener(v -> pickTree(PICK_OUTPUT));
+        Button retry = new Button(this); retry.setText("Retry held request(s)");
+        retry.setOnClickListener(v -> retryHeld());
+        runButton = new Button(this); runButton.setText("Start watching");
+        runButton.setOnClickListener(v -> toggleRun());
+        status = new TextView(this); status.setPadding(12, 8, 12, 8); status.setTextSize(14);
+        controls.addView(input); controls.addView(output); controls.addView(runButton); controls.addView(retry); controls.addView(status);
+        ScrollView scroller = new ScrollView(this); scroller.addView(controls);
+        root.addView(scroller, new LinearLayout.LayoutParams(-1, -2));
+        web = new WebView(this);
+        web.getSettings().setJavaScriptEnabled(true);
+        web.getSettings().setDomStorageEnabled(true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
+        web.setWebChromeClient(new WebChromeClient());
+        web.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                String scheme = request.getUrl().getScheme();
+                return scheme == null || !scheme.equalsIgnoreCase("https");
+            }
+            @Override public void onPageFinished(WebView view, String url) {
+                showStatus("Agent v0.2.0. Page loaded. Sign in here if needed; keep this app open while it watches.");
+            }
+        });
+        root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
+        setContentView(root);
+    }
+
+    private void pickTree(int request) {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(intent, request);
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        Uri tree = data.getData();
+        int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        try { getContentResolver().takePersistableUriPermission(tree, flags); } catch (Exception ignored) {}
+        SharedPreferences.Editor e = getSharedPreferences(PREFS, MODE_PRIVATE).edit();
+        if (request == PICK_INPUT) { inputTree = tree; e.putString("input_tree", tree.toString()); }
+        if (request == PICK_OUTPUT) { outputTree = tree; e.putString("output_tree", tree.toString()); }
+        e.apply();
+        Toast.makeText(this, request == PICK_INPUT ? "Input folder selected" : "Output folder selected", Toast.LENGTH_SHORT).show();
+    }
+
+    private void toggleRun() {
+        if (running) {
+            running = false; runButton.setText("Start watching");
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            showStatus("Paused. Current request is held; it will not be resent automatically.");
+            return;
+        }
+        if (inputTree == null || outputTree == null) {
+            showStatus("Choose both folders first. Use shared storage so Termux can put prompts there."); return;
+        }
+        running = true; runButton.setText("Pause watching");
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        showStatus("Watching for .txt prompts. Keep DeepSeek signed in and this app open.");
+        handler.post(scanRunnable);
+    }
+
+    private final Runnable scanRunnable = new Runnable() {
+        @Override public void run() {
+            if (!running) return;
+            if (!busy) {
+                Job next = findNextJob();
+                if (next != null) beginJob(next);
+            } else if (active != null) {
+                checkReply();
+            }
+            handler.postDelayed(this, busy ? 1200 : SCAN_MS);
+        }
+    };
+
+    private Job findNextJob() {
+        try {
+            for (Document d : listDocuments(inputTree)) {
+                if (!d.name.toLowerCase(Locale.ROOT).endsWith(".txt")) continue;
+                String prompt = readText(d.uri);
+                if (prompt.trim().isEmpty()) continue;
+                String hash = sha256(d.name + "\n" + prompt);
+                if (completed.contains(hash) || wasUncertain(hash)) continue;
+                String outputName = d.name.replaceFirst("(?i)\\.txt$", "") + "_" + hash.substring(0, 8) + ".response.txt";
+                if (containsName(outputTree, outputName)) {
+                    completed.add(hash);
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putStringSet("completed", new HashSet<>(completed)).putString("state_" + hash, "done").apply();
+                    continue;
+                }
+                return new Job(d.uri, d.name, hash, prompt);
+            }
+        } catch (Exception e) { showStatus("Folder read error: " + e.getMessage()); }
+        return null;
+    }
+
+    private void beginJob(Job job) {
+        String currentUrl = web.getUrl();
+        if (currentUrl == null || !currentUrl.startsWith("https://chat.deepseek.com")) {
+            showStatus("Open DeepSeek and sign in before starting a request."); return;
+        }
+        busy = true; active = job; stableTicks = 0; responseTicks = 0; lastCandidate = ""; enterFallbackUsed = false;
+        mark(job.hash, "processing");
+        showStatus("Sending: " + job.name);
+        web.evaluateJavascript(readAssistantScript(), value -> {
+            baseline = parseString(value);
+            submitJob(job);
+        });
+    }
+
+    private void submitJob(Job job) {
+        String script = "(() => {" +
+            "const visible=e=>!!(e&&e.getClientRects().length);" +
+            "const els=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(visible);" +
+            "const e=els[els.length-1]; if(!e) return 'NO_COMPOSER';" +
+            "const p=" + JSONObject.quote(job.prompt) + ";" +
+            "if(e.isContentEditable){e.focus();e.textContent=p;}else{const s=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value')?.set;s?s.call(e,p):e.value=p;}" +
+            "e.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:p}));e.dispatchEvent(new Event('change',{bubbles:true}));" +
+            "const usable=x=>visible(x)&&!x.disabled&&x.getAttribute('aria-disabled')!=='true';" +
+            "const all=[...document.querySelectorAll('button,[role=button],[tabindex=0]')].filter(usable);" +
+            "let send=all.find(x=>/send|submit|发送/i.test((x.getAttribute('aria-label')||'')+' '+(x.title||'')+' '+(x.innerText||'')+' '+(x.getAttribute('data-testid')||'')));" +
+            "if(!send){let n=e;for(let i=0;i<10&&n;i++,n=n.parentElement){const er=e.getBoundingClientRect();const inside=[...n.querySelectorAll('button,[role=button],[tabindex=0]')].filter(usable);if(inside.length>=2){const row=inside.filter(x=>x.getBoundingClientRect().top>=er.top-4);const picks=row.length?row:inside;picks.sort((x,y)=>y.getBoundingClientRect().right-x.getBoundingClientRect().right);send=picks[0];break;}}}" +
+            "if(!send)return 'NO_SEND_BUTTON';send.focus();send.click();return 'CLICKED_SEND';})()";
+        web.evaluateJavascript(script, value -> {
+            if (value != null && value.contains("NO_COMPOSER")) {
+                mark(job.hash, "uncertain"); busy = false; active = null;
+                showStatus("Couldn't identify DeepSeek's prompt box. This request was held, not discarded.");
+            } else if (value != null && value.contains("NO_SEND_BUTTON")) {
+                mark(job.hash, "uncertain"); busy = false; active = null;
+                showStatus("Prompt filled, but couldn't find DeepSeek's send button. Request held; tap Retry after fixing.");
+            } else {
+                showStatus("Tried the send control; checking that DeepSeek accepted it…");
+                handler.postDelayed(() -> verifySubmission(job), 1800);
+            }
+        });
+    }
+
+    private void verifySubmission(Job job) {
+        if (active != job || !busy) return;
+        String script = "(() => {const v=e=>!!(e&&e.getClientRects().length);" +
+            "const e=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(v).slice(-1)[0];" +
+            "if(!e)return 'NO_COMPOSER';const t=e.isContentEditable?(e.innerText||e.textContent||''):(e.value||'');" +
+            "return t.trim()?'STILL_FILLED':'CLEARED';})()";
+        web.evaluateJavascript(script, value -> {
+            String result = parseString(value);
+            if (result.contains("STILL_FILLED")) {
+                if (!enterFallbackUsed) {
+                    enterFallbackUsed = true;
+                    showStatus("Send control did not submit; trying Enter once…");
+                    web.requestFocus();
+                    web.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER));
+                    web.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER));
+                    handler.postDelayed(() -> verifySubmission(job), 1200);
+                } else {
+                    mark(job.hash, "uncertain"); busy = false; active = null;
+                    showStatus("DeepSeek still has the prompt in its box; it was not sent. Request held.");
+                }
+            } else if (result.contains("CLEARED") || result.contains("NO_COMPOSER")) {
+                showStatus("Request submitted. Waiting for DeepSeek to finish…");
+            } else {
+                mark(job.hash, "uncertain"); busy = false; active = null;
+                showStatus("Could not verify the send. Request held to avoid a duplicate.");
+            }
+        });
+    }
+
+    private void checkReply() {
+        responseTicks++;
+        if (responseTicks > 600) { holdUncertain("Timed out waiting for a finished reply."); return; }
+        web.evaluateJavascript(readStateScript(), value -> {
+            try {
+                String json = parseString(value);
+                JSONObject state = new JSONObject(json);
+                String answer = state.optString("answer", "").trim();
+                boolean generating = state.optBoolean("generating", true);
+                if (answer.length() > 0 && !answer.equals(baseline)) {
+                    if (answer.equals(lastCandidate)) stableTicks++; else { lastCandidate = answer; stableTicks = 0; }
+                    if (!generating && stableTicks >= 5) finishJob(answer);
+                }
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private String readAssistantScript() {
+        return "(() => {const ss=['[data-message-role=assistant]','[data-role=assistant]','.ds-markdown','[class*=markdown]'];" +
+            "let a=[];for(const s of ss){a=[...document.querySelectorAll(s)].filter(e=>e.getClientRects().length).map(e=>e.innerText||'').filter(t=>t.trim());if(a.length)break;}" +
+            "return JSON.stringify(a.length?a[a.length-1]:'');})()";
+    }
+
+    private String readStateScript() {
+        return "(() => {const ss=['[data-message-role=assistant]','[data-role=assistant]','.ds-markdown','[class*=markdown]'];" +
+            "let a=[];for(const s of ss){a=[...document.querySelectorAll(s)].filter(e=>e.getClientRects().length).map(e=>e.innerText||'').filter(t=>t.trim());if(a.length)break;}" +
+            "const stop=[...document.querySelectorAll('button')].some(b=>b.getClientRects().length&&/stop|停止/i.test((b.getAttribute('aria-label')||'')+' '+(b.title||'')+' '+(b.innerText||'')));" +
+            "return JSON.stringify({answer:a.length?a[a.length-1]:'',generating:stop});})()";
+    }
+
+    private void finishJob(String answer) {
+        Job done = active;
+        if (done == null) return;
+        try {
+            String base = done.name.replaceFirst("(?i)\\.txt$", "");
+            String outputName = base + "_" + done.hash.substring(0, 8) + ".response.txt";
+            writeAtomically(outputTree, outputName, answer);
+            completed.add(done.hash);
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putStringSet("completed", new HashSet<>(completed)).putString("state_" + done.hash, "done").apply();
+            busy = false; active = null; baseline = "";
+            showStatus("Saved reply for " + done.name + " as " + outputName);
+        } catch (Exception e) { holdUncertain("Reply was read, but output write failed: " + e.getMessage()); }
+    }
+
+    private void holdUncertain(String message) {
+        if (active != null) mark(active.hash, "uncertain");
+        busy = false; active = null; showStatus(message + " The input stays in the folder; check the chat and output before retrying.");
+    }
+
+    private boolean wasUncertain(String hash) {
+        return "uncertain".equals(getSharedPreferences(PREFS, MODE_PRIVATE).getString("state_" + hash, "")) ||
+               "processing".equals(getSharedPreferences(PREFS, MODE_PRIVATE).getString("state_" + hash, ""));
+    }
+
+    private void mark(String hash, String state) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("state_" + hash, state).apply();
+    }
+
+    private void retryHeld() {
+        if (running || busy || inputTree == null) {
+            showStatus("Pause watching first, then retry held requests."); return;
+        }
+        int count = 0;
+        try {
+            for (Document d : listDocuments(inputTree)) {
+                if (!d.name.toLowerCase(Locale.ROOT).endsWith(".txt")) continue;
+                String prompt = readText(d.uri);
+                if (prompt.trim().isEmpty()) continue;
+                String hash = sha256(d.name + "\n" + prompt);
+                String state = getSharedPreferences(PREFS, MODE_PRIVATE).getString("state_" + hash, "");
+                if ("uncertain".equals(state) || "processing".equals(state)) {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove("state_" + hash).apply();
+                    count++;
+                }
+            }
+            showStatus(count == 0 ? "No held requests found." : "Cleared " + count + " held request(s). Check DeepSeek/output first to avoid duplicate work, then tap Start.");
+        } catch (Exception e) { showStatus("Could not retry held requests: " + e.getMessage()); }
+    }
+
+    private static final class Document { final Uri uri; final String name; Document(Uri u,String n){uri=u;name=n;} }
+
+    private List<Document> listDocuments(Uri tree) throws Exception {
+        List<Document> result = new ArrayList<>();
+        String rootId = DocumentsContract.getTreeDocumentId(tree);
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, rootId);
+        String[] cols = {DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE};
+        try (Cursor c = getContentResolver().query(children, cols, null, null, null)) {
+            if (c != null) while (c.moveToNext()) {
+                String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
+                if (name != null && !DocumentsContract.Document.MIME_TYPE_DIR.equals(mime))
+                    result.add(new Document(DocumentsContract.buildDocumentUriUsingTree(tree, id), name));
+            }
+        }
+        return result;
+    }
+
+    private String readText(Uri uri) throws Exception {
+        StringBuilder b = new StringBuilder();
+        try (InputStream in = getContentResolver().openInputStream(uri); BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            char[] buf = new char[4096]; int n; while ((n = r.read(buf)) > 0) b.append(buf, 0, n);
+        }
+        return b.toString();
+    }
+
+    private void writeAtomically(Uri tree, String name, String text) throws Exception {
+        // ACTION_OPEN_DOCUMENT_TREE returns a tree URI. DocumentsContract's
+        // createDocument requires the tree's root document URI as its parent.
+        Uri parent = DocumentsContract.buildDocumentUriUsingTree(
+                tree, DocumentsContract.getTreeDocumentId(tree));
+        String tmpName = "." + name + ".part";
+        Uri tmp = DocumentsContract.createDocument(getContentResolver(), parent, "text/plain", tmpName);
+        if (tmp == null) throw new IllegalStateException("Could not create temporary output file");
+        try (OutputStream out = getContentResolver().openOutputStream(tmp, "wt")) {
+            if (out == null) throw new IllegalStateException("Could not open output file");
+            out.write(text.getBytes(StandardCharsets.UTF_8)); out.flush();
+        }
+        Uri renamed = null;
+        try { renamed = DocumentsContract.renameDocument(getContentResolver(), tmp, name); } catch (Exception ignored) {}
+        if (renamed == null) {
+            Uri finalUri = DocumentsContract.createDocument(getContentResolver(), parent, "text/plain", name);
+            if (finalUri == null) throw new IllegalStateException("Could not publish final output");
+            try (OutputStream out = getContentResolver().openOutputStream(finalUri, "wt")) {
+                if (out == null) throw new IllegalStateException("Could not write final output");
+                out.write(text.getBytes(StandardCharsets.UTF_8)); out.flush();
+            }
+            try { DocumentsContract.deleteDocument(getContentResolver(), tmp); } catch (Exception ignored) {}
+        }
+    }
+
+    private boolean containsName(Uri tree, String name) throws Exception {
+        for (Document d : listDocuments(tree)) if (name.equals(d.name)) return true;
+        return false;
+    }
+
+    private static String sha256(String value) throws Exception {
+        byte[] bytes = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+        StringBuilder b = new StringBuilder(); for (byte x : bytes) b.append(String.format(Locale.ROOT, "%02x", x)); return b.toString();
+    }
+
+    private static String parseString(String value) {
+        try { Object parsed = new JSONTokener(value).nextValue(); return parsed instanceof String ? (String) parsed : String.valueOf(parsed); }
+        catch (Exception e) { return value == null ? "" : value; }
+    }
+
+    private void showStatus(String text) { if (status != null) status.setText(text); }
+
+    @Override protected void onDestroy() {
+        running = false;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (web != null) { web.stopLoading(); web.destroy(); }
+        super.onDestroy();
+    }
+}
