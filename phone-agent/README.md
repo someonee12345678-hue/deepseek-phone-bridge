@@ -14,6 +14,7 @@ This is an Android app project, not the old Termux/ADB script. It embeds Android
 - The app uses a separate WebView data store; it does not reuse a DeepSeek login from Chrome or the DeepSeek app. Sign in inside this app. If DeepSeek refuses embedded WebViews or requires a browser-only feature, this route will need a different browser integration.
 - Version 0.4.3 fixes output creation by converting Android's selected folder-tree URI to the root document URI required by `DocumentsContract.createDocument`.
 - Version 0.4.4 retries a native Enter key once when DeepSeek's send button click leaves the prompt in the composer.
+- Version 0.4.5 quotes the numeric tabindex selector so the send-script selector parses in WebView.
 
 ## Folder setup
 
