@@ -1,0 +1,7 @@
+Issue title: [DeepSeek] <short fictional test title>
+
+Issue body:
+DEEPSEEK-PHONE-BRIDGE/1
+
+PROMPT:
+<your prompt text>
