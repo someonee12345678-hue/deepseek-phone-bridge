@@ -21,20 +21,27 @@ author is the configured owner, and whose body starts with the protocol below.
 
 ## Termux setup
 
-After downloading `DeepSeekPhoneGitHubBridge.zip` to Downloads, extract it in
-Termux with:
+In Termux, install GitHub CLI and Python:
 
 ```sh
-mkdir -p ~/deepseek-github-bridge
-unzip -o ~/storage/downloads/DeepSeekPhoneGitHubBridge.zip -d ~/deepseek-github-bridge
+pkg install gh python
 ```
 
-The GitHub CLI (`gh`) must be installed and authenticated on the phone. This
-is a separate login from Codex. If `gh auth status` says it is not logged in,
-run `gh auth login` interactively in Termux; do not paste or send any
-one-time code or token into chat.
+Sign in to GitHub from Termux. This is separate from Codex login. The CLI may
+offer a browser-based sign-in; complete it on your phone and keep any code
+private:
 
-Run the bridge with the actual private repo name:
+```sh
+gh auth login
+```
+
+Then clone this private repository:
+
+```sh
+gh repo clone someonee12345678-hue/deepseek-phone-bridge ~/deepseek-github-bridge
+```
+
+Run the bridge with the private repo name:
 
 ```sh
 python ~/deepseek-github-bridge/bridge.py \
