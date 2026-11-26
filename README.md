@@ -76,6 +76,33 @@ response as a comment containing a unique marker, then closes the issue. It
 keeps local inputs/outputs and a private state file so interrupted polls do
 not overwrite requests or post duplicate replies.
 
+## Apply a chatbot code patch
+
+The issue bridge returns text; it does not edit a project automatically. The
+first patch tool is deliberately review-first. Ask the chatbot for exactly one
+unified diff in a fenced `diff` block, then use the saved `.response.txt` file:
+
+```sh
+python ~/deepseek-phone-bridge/patch_apply.py \
+  --repo ~/path/to/your/project \
+  --response ~/storage/shared/code_requests/RESPONSE_FILE.response.txt
+```
+
+The default command validates the patch without changing files. It requires a
+clean Git worktree and rejects unsafe paths, binary patches, symlinks, and
+renames. If validation succeeds, apply it on a new `codex/` branch:
+
+```sh
+python ~/deepseek-phone-bridge/patch_apply.py \
+  --repo ~/path/to/your/project \
+  --response ~/storage/shared/code_requests/RESPONSE_FILE.response.txt \
+  --apply --branch codex/issue-N
+```
+
+It applies the diff only. It does not execute chatbot output, run tests, commit,
+push, or merge. Inspect the branch with `git diff` before deciding what to do
+next. Replace the example project and response paths with the real paths.
+
 ## Safety and limitations
 
 - Never use a public repository for prompts or replies. The poller exits if
