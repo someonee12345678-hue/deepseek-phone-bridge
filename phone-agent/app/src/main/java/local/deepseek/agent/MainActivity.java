@@ -41,8 +41,7 @@ import java.util.Locale;
 import java.util.Set;
 
 public class MainActivity extends Activity {
-    private static final int PICK_INPUT = 1;
-    private static final int PICK_OUTPUT = 2;
+    private static final int PICK_FOLDER = 1;
     private static final long SCAN_MS = 4000;
     private static final String PREFS = "agent_state";
     private final Handler handler = new Handler();
@@ -74,14 +73,15 @@ public class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        String in = prefs.getString("input_tree", null);
-        String out = prefs.getString("output_tree", null);
-        if (in != null) inputTree = Uri.parse(in);
-        if (out != null) outputTree = Uri.parse(out);
+        String shared = prefs.getString("shared_tree", null);
+        if (shared != null) {
+            inputTree = Uri.parse(shared);
+            outputTree = inputTree;
+        }
         completed.addAll(prefs.getStringSet("completed", new HashSet<>()));
         buildUi();
         web.loadUrl("https://chat.deepseek.com");
-        showStatus("Sign in to DeepSeek in this app. Choose input and output folders, then tap Start.");
+        showStatus("Sign in to DeepSeek in this app. Choose one shared folder for prompts and replies, then tap Start.");
     }
 
     private void buildUi() {
@@ -98,16 +98,14 @@ public class MainActivity extends Activity {
         });
         LinearLayout controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.VERTICAL);
-        Button input = new Button(this); input.setText("Choose code_requests folder");
-        input.setOnClickListener(v -> pickTree(PICK_INPUT));
-        Button output = new Button(this); output.setText("Choose code_output folder");
-        output.setOnClickListener(v -> pickTree(PICK_OUTPUT));
+        Button folder = new Button(this); folder.setText("Choose prompts + replies folder");
+        folder.setOnClickListener(v -> pickTree(PICK_FOLDER));
         Button retry = new Button(this); retry.setText("Retry held request(s)");
         retry.setOnClickListener(v -> retryHeld());
         runButton = new Button(this); runButton.setText("Start watching");
         runButton.setOnClickListener(v -> toggleRun());
         status = new TextView(this); status.setPadding(12, 8, 12, 8); status.setTextSize(14);
-        controls.addView(input); controls.addView(output); controls.addView(runButton); controls.addView(retry); controls.addView(status);
+        controls.addView(folder); controls.addView(runButton); controls.addView(retry); controls.addView(status);
         ScrollView scroller = new ScrollView(this); scroller.addView(controls);
         root.addView(scroller, new LinearLayout.LayoutParams(-1, -2));
         web = new WebView(this);
@@ -141,10 +139,15 @@ public class MainActivity extends Activity {
         int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
         try { getContentResolver().takePersistableUriPermission(tree, flags); } catch (Exception ignored) {}
         SharedPreferences.Editor e = getSharedPreferences(PREFS, MODE_PRIVATE).edit();
-        if (request == PICK_INPUT) { inputTree = tree; e.putString("input_tree", tree.toString()); }
-        if (request == PICK_OUTPUT) { outputTree = tree; e.putString("output_tree", tree.toString()); }
+        if (request == PICK_FOLDER) {
+            inputTree = tree;
+            outputTree = tree;
+            e.putString("shared_tree", tree.toString());
+            e.remove("input_tree");
+            e.remove("output_tree");
+        }
         e.apply();
-        Toast.makeText(this, request == PICK_INPUT ? "Input folder selected" : "Output folder selected", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "Shared folder selected", Toast.LENGTH_SHORT).show();
     }
 
     private void toggleRun() {
@@ -155,11 +158,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (inputTree == null || outputTree == null) {
-            showStatus("Choose both folders first. Use shared storage so Termux can put prompts there."); return;
-        }
-        if (sameFolder(inputTree, outputTree)) {
-            showStatus("Input and output must be different folders. Select code_requests for input and code_output for output.");
-            return;
+            showStatus("Choose one shared folder first. Termux and this app must both have access to it."); return;
         }
         running = true; runButton.setText("Pause watching");
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -398,18 +397,6 @@ public class MainActivity extends Activity {
                 out.write(text.getBytes(StandardCharsets.UTF_8)); out.flush();
             }
             try { DocumentsContract.deleteDocument(getContentResolver(), tmp); } catch (Exception ignored) {}
-        }
-    }
-
-    private boolean sameFolder(Uri first, Uri second) {
-        if (first == null || second == null) return false;
-        if (first.equals(second)) return true;
-        try {
-            return first.getAuthority().equals(second.getAuthority())
-                    && DocumentsContract.getTreeDocumentId(first)
-                            .equals(DocumentsContract.getTreeDocumentId(second));
-        } catch (Exception e) {
-            return false;
         }
     }
 
