@@ -76,32 +76,44 @@ response as a comment containing a unique marker, then closes the issue. It
 keeps local inputs/outputs and a private state file so interrupted polls do
 not overwrite requests or post duplicate replies.
 
-## Apply a chatbot code patch
+## Automated code requests
 
-The issue bridge returns text; it does not edit a project automatically. The
-first patch tool is deliberately review-first. Ask the chatbot for exactly one
-unified diff in a fenced `diff` block, then use the saved `.response.txt` file:
+For text-only requests, keep the title prefix `[DeepSeek]`. For code changes,
+use `[DeepSeek-Code]`; the bridge will ask DeepSeek for one fenced unified
+diff, validate it, apply it on a new branch in the configured local checkout,
+commit and push that branch, and open a **draft** pull request. It closes the
+issue only after the draft PR is created. It does not run chatbot-provided
+commands, run tests, or merge the PR.
 
-```sh
-python ~/deepseek-phone-bridge/patch_apply.py \
-  --repo ~/path/to/your/project \
-  --response ~/storage/shared/code_requests/RESPONSE_FILE.response.txt
-```
-
-The default command validates the patch without changing files. It requires a
-clean Git worktree and rejects unsafe paths, binary patches, symlinks, and
-renames. If validation succeeds, apply it on a new `codex/` branch:
+The target project must already be cloned in Termux, have a GitHub `origin`,
+be on its default branch, and have a clean worktree. Start the bridge with
+`--code-repo` pointing to that clone:
 
 ```sh
-python ~/deepseek-phone-bridge/patch_apply.py \
-  --repo ~/path/to/your/project \
-  --response ~/storage/shared/code_requests/RESPONSE_FILE.response.txt \
-  --apply --branch codex/issue-N
+python ~/deepseek-github-bridge/bridge.py \
+  --repo someonee12345678-hue/deepseek-phone-bridge \
+  --owner someonee12345678-hue \
+  --code-repo ~/path/to/your/project
 ```
 
-It applies the diff only. It does not execute chatbot output, run tests, commit,
-push, or merge. Inspect the branch with `git diff` before deciding what to do
-next. Replace the example project and response paths with the real paths.
+An example code issue body:
+
+```text
+DEEPSEEK-PHONE-BRIDGE/1
+
+PROMPT:
+Add a small Python program named hello.py that prints Hello from my phone.
+```
+
+The bridge adds the diff-only output instruction. It saves the app's reply in
+the shared request folder, validates the patch, and opens a draft PR for review.
+A clean, current checkout and GitHub CLI write access to the target repository
+are required. If patch validation or PR creation fails, the issue stays open
+and the error is printed in Termux.
+
+For manual patch review without creating a PR, use `patch_apply.py`. Its
+default mode validates only. The `--apply --branch codex/<name>` options apply
+the patch on a new branch without committing, pushing, or running code.
 
 ## Safety and limitations
 
