@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Private GitHub Issues <-> DeepSeek Folder Agent bridge for Termux.
+"""Private GitHub Issues <-> phone chat folder agent bridge for Termux.
 
 The bridge forwards owner-authored issue text to the existing local folder
 watcher. It never executes issue content.
@@ -21,8 +21,8 @@ from typing import Any
 
 
 PROTOCOL = "DEEPSEEK-PHONE-BRIDGE/1"
-TITLE_PREFIX = "[DeepSeek]"
-CODE_TITLE_PREFIX = "[DeepSeek-Code]"
+TEXT_TITLE_PREFIXES = ("[DeepSeek]", "[Claude]")
+CODE_TITLE_PREFIXES = ("[DeepSeek-Code]", "[Claude-Code]")
 MAX_COMMENT_BYTES = 60_000
 POLL_SECONDS_DEFAULT = 20
 
@@ -166,7 +166,7 @@ def comment_and_close(repo: str, issue_number: int, prompt: str, input_name: str
     marker = f"<!-- deepseek-phone-bridge-result:{issue_number}:{digest} -->"
     if not existing_result_marker(repo, issue_number, marker):
         comment_body = (
-            f"DeepSeek reply for request #{issue_number}:\n\n{answer}\n\n{marker}"
+            f"Chatbot reply for request #{issue_number}:\n\n{answer}\n\n{marker}"
         )
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
             f.write(comment_body)
@@ -249,12 +249,12 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
         raise BridgeError("Patch produced no changes.")
     git_output(root, "add", "--all")
     clean_title = re.sub(r"[^A-Za-z0-9 ._-]", "", issue_title).strip()[:64] or f"issue {issue_number}"
-    git_output(root, "commit", "-m", f"DeepSeek proposal: {clean_title}")
+    git_output(root, "commit", "-m", f"Chatbot proposal: {clean_title}")
     git_output(root, "push", "--set-upstream", "origin", branch)
 
     pr_title = f"[Draft] {clean_title}"[:120]
     pr_body = (
-        f"Proposed code patch from DeepSeek bridge issue #{issue_number}.\n\n"
+        f"Proposed code patch from phone bridge issue #{issue_number}.\n\n"
         "The patch was applied on an isolated branch after validation. "
         "No chatbot-provided commands were executed and no tests were run. "
         "Review the diff before merging."
@@ -307,10 +307,11 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     number = issue.get("number")
     title = issue.get("title") or ""
     author = (issue.get("author") or {}).get("login") or ""
-    code_mode = title.startswith(CODE_TITLE_PREFIX)
+    code_mode = title.startswith(CODE_TITLE_PREFIXES)
+    text_mode = title.startswith(TEXT_TITLE_PREFIXES)
     if not isinstance(number, int) or author.casefold() != owner.casefold():
         return
-    if not (title.startswith(TITLE_PREFIX) or code_mode):
+    if not (text_mode or code_mode):
         return
     if code_mode and code_repo is None:
         print(f"Issue #{number}: code mode needs --code-repo; no prompt was dispatched.")
@@ -384,7 +385,7 @@ def main() -> int:
                         help="optional separate reply folder; defaults to --input")
     parser.add_argument("--state", type=Path, default=Path.home() / ".deepseek_phone_bridge_state.json")
     parser.add_argument("--code-repo", type=Path, default=None,
-                        help="local clean GitHub checkout used only for [DeepSeek-Code] issues")
+                        help="local clean GitHub checkout used only for [DeepSeek-Code] or [Claude-Code] issues")
     parser.add_argument("--poll", type=int, default=POLL_SECONDS_DEFAULT)
     parser.add_argument("--once", action="store_true", help="perform one poll and exit")
     args = parser.parse_args()
@@ -406,7 +407,7 @@ def main() -> int:
     try:
         identity = verify_private_repo(args.repo, args.owner)
         print(f"Authenticated as {identity}; private repo verified: {args.repo}.")
-        print("Text issues return replies; [DeepSeek-Code] issues apply validated diff data and open draft PRs. No chatbot commands are executed.")
+        print("Chat issues return replies; [DeepSeek-Code] and [Claude-Code] issues apply validated diff data and open draft PRs. No chatbot commands are executed.")
         state = read_state(args.state)
         while True:
             try:
