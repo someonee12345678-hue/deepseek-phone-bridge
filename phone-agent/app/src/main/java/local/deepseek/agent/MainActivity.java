@@ -218,9 +218,21 @@ public class MainActivity extends Activity {
             for (Document d : listDocuments(inputTree)) {
                 String lowerName = d.name.toLowerCase(Locale.ROOT);
                 if (!lowerName.endsWith(".txt") || lowerName.endsWith(".response.txt")) continue;
-                String prompt = readText(d.uri);
-                if (prompt.trim().isEmpty()) continue;
-                String hash = sha256(d.name + "\n" + prompt);
+                String rawPrompt = readText(d.uri);
+                if (rawPrompt.trim().isEmpty()) continue;
+                String hash = sha256(d.name + "\n" + rawPrompt);
+                String prompt = rawPrompt;
+                String providerHeader = "PHONE-CHAT-PROVIDER: ";
+                if (prompt.startsWith(providerHeader)) {
+                    int lineEnd = prompt.indexOf('\n');
+                    String requiredProvider = lineEnd < 0 ? prompt.substring(providerHeader.length()).trim()
+                            : prompt.substring(providerHeader.length(), lineEnd).trim();
+                    if (!requiredProvider.equals(selectedProvider)) {
+                        showStatus("Request is for " + requiredProvider + ", but " + selectedProvider + " is selected. Switch chatbots before continuing.");
+                        return null;
+                    }
+                    prompt = lineEnd < 0 ? "" : prompt.substring(lineEnd + 1).replaceFirst("\\A\\s*\\n", "");
+                }
                 if (completed.contains(hash) || wasUncertain(hash)) continue;
                 String outputName = d.name.replaceFirst("(?i)\\.txt$", "") + "_" + hash.substring(0, 8) + ".response.txt";
                 if (containsName(outputTree, outputName)) {
