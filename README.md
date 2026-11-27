@@ -96,7 +96,7 @@ python ~/deepseek-github-bridge/bridge.py \
   --code-repo ~/path/to/your/project
 ```
 
-An example code issue body:
+Use a title beginning with `[DeepSeek-Code]`, such as `[DeepSeek-Code] add hello.py`. Its body is:
 
 ```text
 DEEPSEEK-PHONE-BRIDGE/1
