@@ -92,7 +92,7 @@ bash ./gradlew --no-daemon --max-workers=2 :app:assembleDebug
 APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
 if [ ! -f "$APK" ]; then echo "Build finished but APK was not found." >&2; exit 3; fi
 if [ -d "$HOME/storage/downloads" ]; then
-  DEST="$HOME/storage/downloads/DeepSeekFolderAgent-debug.apk"
+  DEST="$HOME/storage/downloads/ChatbotFolderAgent-debug.apk"
   cp "$APK" "$DEST"
   echo "APK saved to $DEST"
   if command -v termux-open >/dev/null 2>&1; then termux-open "$DEST"; fi

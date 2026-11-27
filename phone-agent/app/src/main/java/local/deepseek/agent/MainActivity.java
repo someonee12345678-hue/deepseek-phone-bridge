@@ -1,6 +1,7 @@
 package local.deepseek.agent;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
@@ -44,11 +45,15 @@ public class MainActivity extends Activity {
     private static final int PICK_FOLDER = 1;
     private static final long SCAN_MS = 4000;
     private static final String PREFS = "agent_state";
+    private static final String PROVIDER_DEEPSEEK = "DeepSeek";
+    private static final String PROVIDER_CLAUDE = "Claude";
     private final Handler handler = new Handler();
     private final Set<String> completed = new HashSet<>();
     private WebView web;
     private TextView status;
     private Button runButton;
+    private Button providerButton;
+    private String selectedProvider = PROVIDER_DEEPSEEK;
     private Uri inputTree;
     private Uri outputTree;
     private boolean running = false;
@@ -73,6 +78,8 @@ public class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        selectedProvider = prefs.getString("chatbot_provider", PROVIDER_DEEPSEEK);
+        if (!PROVIDER_CLAUDE.equals(selectedProvider)) selectedProvider = PROVIDER_DEEPSEEK;
         String shared = prefs.getString("shared_tree", null);
         if (shared != null) {
             inputTree = Uri.parse(shared);
@@ -80,8 +87,8 @@ public class MainActivity extends Activity {
         }
         completed.addAll(prefs.getStringSet("completed", new HashSet<>()));
         buildUi();
-        web.loadUrl("https://chat.deepseek.com");
-        showStatus("Sign in to DeepSeek in this app. Choose one shared folder for prompts and replies, then tap Start.");
+        web.loadUrl(providerUrl());
+        showStatus("Sign in to " + selectedProvider + " in this app. Choose one shared folder for prompts and replies, then tap Start.");
     }
 
     private void buildUi() {
@@ -98,6 +105,8 @@ public class MainActivity extends Activity {
         });
         LinearLayout controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.VERTICAL);
+        providerButton = new Button(this); providerButton.setText("Chatbot: " + selectedProvider);
+        providerButton.setOnClickListener(v -> chooseProvider());
         Button folder = new Button(this); folder.setText("Choose prompts + replies folder");
         folder.setOnClickListener(v -> pickTree(PICK_FOLDER));
         Button retry = new Button(this); retry.setText("Retry held request(s)");
@@ -105,7 +114,7 @@ public class MainActivity extends Activity {
         runButton = new Button(this); runButton.setText("Start watching");
         runButton.setOnClickListener(v -> toggleRun());
         status = new TextView(this); status.setPadding(12, 8, 12, 8); status.setTextSize(14);
-        controls.addView(folder); controls.addView(runButton); controls.addView(retry); controls.addView(status);
+        controls.addView(providerButton); controls.addView(folder); controls.addView(runButton); controls.addView(retry); controls.addView(status);
         ScrollView scroller = new ScrollView(this); scroller.addView(controls);
         root.addView(scroller, new LinearLayout.LayoutParams(-1, -2));
         web = new WebView(this);
@@ -119,11 +128,36 @@ public class MainActivity extends Activity {
                 return scheme == null || !scheme.equalsIgnoreCase("https");
             }
             @Override public void onPageFinished(WebView view, String url) {
-                showStatus("Agent v0.2.0. Page loaded. Sign in here if needed; keep this app open while it watches.");
+                showStatus(selectedProvider + " page loaded. Sign in here if needed; keep this app open while it watches.");
             }
         });
         root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
+    }
+
+    private String providerUrl() {
+        return PROVIDER_CLAUDE.equals(selectedProvider) ? "https://claude.ai/" : "https://chat.deepseek.com/";
+    }
+
+    private void chooseProvider() {
+        if (running || busy) {
+            showStatus("Pause watching before switching chatbots.");
+            return;
+        }
+        String[] providers = {PROVIDER_DEEPSEEK, PROVIDER_CLAUDE};
+        int selected = PROVIDER_CLAUDE.equals(selectedProvider) ? 1 : 0;
+        new AlertDialog.Builder(this)
+            .setTitle("Choose chatbot")
+            .setSingleChoiceItems(providers, selected, (dialog, which) -> {
+                selectedProvider = providers[which];
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("chatbot_provider", selectedProvider).apply();
+                providerButton.setText("Chatbot: " + selectedProvider);
+                web.loadUrl(providerUrl());
+                showStatus("Opening " + selectedProvider + ". Sign in, then tap Start watching.");
+                dialog.dismiss();
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
     }
 
     private void pickTree(int request) {
@@ -162,7 +196,7 @@ public class MainActivity extends Activity {
         }
         running = true; runButton.setText("Pause watching");
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        showStatus("Watching for .txt prompts. Keep DeepSeek signed in and this app open.");
+        showStatus("Watching for .txt prompts. Keep " + selectedProvider + " signed in and this app open.");
         handler.post(scanRunnable);
     }
 
@@ -184,9 +218,21 @@ public class MainActivity extends Activity {
             for (Document d : listDocuments(inputTree)) {
                 String lowerName = d.name.toLowerCase(Locale.ROOT);
                 if (!lowerName.endsWith(".txt") || lowerName.endsWith(".response.txt")) continue;
-                String prompt = readText(d.uri);
-                if (prompt.trim().isEmpty()) continue;
-                String hash = sha256(d.name + "\n" + prompt);
+                String rawPrompt = readText(d.uri);
+                if (rawPrompt.trim().isEmpty()) continue;
+                String hash = sha256(d.name + "\n" + rawPrompt);
+                String prompt = rawPrompt;
+                String providerHeader = "PHONE-CHAT-PROVIDER: ";
+                if (prompt.startsWith(providerHeader)) {
+                    int lineEnd = prompt.indexOf('\n');
+                    String requiredProvider = lineEnd < 0 ? prompt.substring(providerHeader.length()).trim()
+                            : prompt.substring(providerHeader.length(), lineEnd).trim();
+                    if (!requiredProvider.equals(selectedProvider)) {
+                        showStatus("Request is for " + requiredProvider + ", but " + selectedProvider + " is selected. Switch chatbots before continuing.");
+                        return null;
+                    }
+                    prompt = lineEnd < 0 ? "" : prompt.substring(lineEnd + 1).replaceFirst("\\A\\s*\\n", "");
+                }
                 if (completed.contains(hash) || wasUncertain(hash)) continue;
                 String outputName = d.name.replaceFirst("(?i)\\.txt$", "") + "_" + hash.substring(0, 8) + ".response.txt";
                 if (containsName(outputTree, outputName)) {
@@ -202,8 +248,8 @@ public class MainActivity extends Activity {
 
     private void beginJob(Job job) {
         String currentUrl = web.getUrl();
-        if (currentUrl == null || !currentUrl.startsWith("https://chat.deepseek.com")) {
-            showStatus("Open DeepSeek and sign in before starting a request."); return;
+        if (currentUrl == null || !currentUrl.startsWith(providerUrl())) {
+            showStatus("Open " + selectedProvider + " and sign in before starting a request."); return;
         }
         busy = true; active = job; stableTicks = 0; responseTicks = 0; lastCandidate = ""; enterFallbackUsed = false;
         mark(job.hash, "processing");
@@ -230,12 +276,12 @@ public class MainActivity extends Activity {
         web.evaluateJavascript(script, value -> {
             if (value != null && value.contains("NO_COMPOSER")) {
                 mark(job.hash, "uncertain"); busy = false; active = null;
-                showStatus("Couldn't identify DeepSeek's prompt box. This request was held, not discarded.");
+                showStatus("Couldn't identify " + selectedProvider + "'s prompt box. This request was held, not discarded.");
             } else if (value != null && value.contains("NO_SEND_BUTTON")) {
                 mark(job.hash, "uncertain"); busy = false; active = null;
-                showStatus("Prompt filled, but couldn't find DeepSeek's send button. Request held; tap Retry after fixing.");
+                showStatus("Prompt filled, but couldn't find " + selectedProvider + "'s send button. Request held; tap Retry after fixing.");
             } else {
-                showStatus("Tried the send control; checking that DeepSeek accepted it…");
+                showStatus("Tried the send control; checking that " + selectedProvider + " accepted it…");
                 handler.postDelayed(() -> verifySubmission(job), 1800);
             }
         });
@@ -259,10 +305,10 @@ public class MainActivity extends Activity {
                     handler.postDelayed(() -> verifySubmission(job), 1200);
                 } else {
                     mark(job.hash, "uncertain"); busy = false; active = null;
-                    showStatus("DeepSeek still has the prompt in its box; it was not sent. Request held.");
+                    showStatus(selectedProvider + " still has the prompt in its box; it was not sent. Request held.");
                 }
             } else if (result.contains("CLEARED") || result.contains("NO_COMPOSER")) {
-                showStatus("Request submitted. Waiting for DeepSeek to finish…");
+                showStatus("Request submitted. Waiting for " + selectedProvider + " to finish…");
             } else {
                 mark(job.hash, "uncertain"); busy = false; active = null;
                 showStatus("Could not verify the send. Request held to avoid a duplicate.");
@@ -288,13 +334,13 @@ public class MainActivity extends Activity {
     }
 
     private String readAssistantScript() {
-        return "(() => {const ss=['[data-message-role=assistant]','[data-role=assistant]','.ds-markdown','[class*=markdown]'];" +
+        return "(() => {const ss=['[data-message-role=assistant]','[data-message-author-role=assistant]','[data-role=assistant]','[data-testid=chat-message]','.font-claude-response','.ds-markdown','[class*=markdown]'];" +
             "let a=[];for(const s of ss){a=[...document.querySelectorAll(s)].filter(e=>e.getClientRects().length).map(e=>e.innerText||'').filter(t=>t.trim());if(a.length)break;}" +
             "return JSON.stringify(a.length?a[a.length-1]:'');})()";
     }
 
     private String readStateScript() {
-        return "(() => {const ss=['[data-message-role=assistant]','[data-role=assistant]','.ds-markdown','[class*=markdown]'];" +
+        return "(() => {const ss=['[data-message-role=assistant]','[data-message-author-role=assistant]','[data-role=assistant]','[data-testid=chat-message]','.font-claude-response','.ds-markdown','[class*=markdown]'];" +
             "let a=[];for(const s of ss){a=[...document.querySelectorAll(s)].filter(e=>e.getClientRects().length).map(e=>e.innerText||'').filter(t=>t.trim());if(a.length)break;}" +
             "const stop=[...document.querySelectorAll('button')].some(b=>b.getClientRects().length&&/stop|停止/i.test((b.getAttribute('aria-label')||'')+' '+(b.title||'')+' '+(b.innerText||'')));" +
             "return JSON.stringify({answer:a.length?a[a.length-1]:'',generating:stop});})()";
@@ -346,7 +392,7 @@ public class MainActivity extends Activity {
                     count++;
                 }
             }
-            showStatus(count == 0 ? "No held requests found." : "Cleared " + count + " held request(s). Check DeepSeek/output first to avoid duplicate work, then tap Start.");
+            showStatus(count == 0 ? "No held requests found." : "Cleared " + count + " held request(s). Check " + selectedProvider + "/output first to avoid duplicate work, then tap Start.");
         } catch (Exception e) { showStatus("Could not retry held requests: " + e.getMessage()); }
     }
 
