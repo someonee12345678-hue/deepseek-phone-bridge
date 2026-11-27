@@ -124,7 +124,7 @@ def verify_private_repo(repo: str, expected_owner: str) -> str:
 def list_issues(repo: str) -> list[dict[str, Any]]:
     # gh issue list uses GraphQL; use REST so polling avoids that endpoint.
     pages = gh_json([
-        "api", "--paginate", "--slurp", f"repos/{repo}/issues",
+        "api", "--paginate", "--slurp", "--method", "GET", f"repos/{repo}/issues",
         "-f", "state=open", "-F", "per_page=100",
     ])
     if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
