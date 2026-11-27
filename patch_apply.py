@@ -44,6 +44,13 @@ def extract_patch(response: str) -> str:
         raise PatchError("Response has more than one diff block; provide exactly one.")
     else:
         patch = response.strip() + "\n"
+        # Android WebView may expose a fenced code block as plain text,
+        # preserving its language label but removing the Markdown fences.
+        lines = patch.splitlines()
+        if len(lines) > 1 and lines[0].strip().casefold() in {"diff", "patch"}:
+            candidate = "\n".join(lines[1:]).lstrip()
+            if candidate.startswith("diff --git "):
+                patch = candidate.rstrip("\n") + "\n"
     if not patch.startswith("diff --git "):
         raise PatchError("Expected a unified diff beginning with 'diff --git'.")
     if len(patch.encode("utf-8")) > MAX_PATCH_BYTES:
