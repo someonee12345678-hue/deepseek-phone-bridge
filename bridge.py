@@ -201,12 +201,6 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
     root = Path(git_output(repo_path, "rev-parse", "--show-toplevel")).resolve()
     repo_slug = repo_slug_from_remote(root)
     base = run_gh(["api", f"repos/{repo_slug}", "--jq", ".default_branch"])
-    current = git_output(root, "branch", "--show-current")
-    if current != base:
-        raise BridgeError(f"Code checkout must be clean and on its default branch ({base}); found {current}.")
-    if git_output(root, "status", "--porcelain"):
-        raise BridgeError("Code checkout has local changes; commit or stash them before patch mode.")
-
     branch = f"codex/issue-{issue_number}"
     existing = run_gh(
         ["pr", "view", branch, "--repo", repo_slug, "--json", "url", "--jq", ".url"],
@@ -214,6 +208,12 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
     )
     if existing.startswith("https://github.com/"):
         return existing, repo_slug
+
+    current = git_output(root, "branch", "--show-current")
+    if current != base:
+        raise BridgeError(f"Code checkout must be clean and on its default branch ({base}); found {current}.")
+    if git_output(root, "status", "--porcelain"):
+        raise BridgeError("Code checkout has local changes; commit or stash them before patch mode.")
     remote_branch = git_output(root, "ls-remote", "--heads", "origin", branch)
     if remote_branch:
         raise BridgeError(f"Remote branch {branch} already exists but has no visible pull request.")
@@ -257,6 +257,7 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
         body_file.unlink(missing_ok=True)
     if not pr_url.startswith("https://github.com/"):
         raise BridgeError("Pull request command returned no GitHub URL.")
+    git_output(root, "switch", base)
     return pr_url, repo_slug
 
 
