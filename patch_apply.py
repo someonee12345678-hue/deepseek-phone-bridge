@@ -44,19 +44,17 @@ def extract_patch(response: str) -> str:
         raise PatchError("Response has more than one diff block; provide exactly one.")
     else:
         patch = response.strip() + "\n"
-        # Android WebView may expose a fenced code block as plain text,
-        # preserving its language label but removing the Markdown fences.
-        lines = patch.splitlines()
-        if len(lines) > 1 and lines[0].strip().casefold() in {"diff", "patch"}:
-            candidate = "\n".join(lines[1:]).lstrip()
-            if candidate.startswith("diff --git "):
-                patch = candidate.rstrip("\n") + "\n"
+    # Android WebView may include code-block toolbar text in innerText.
+    # Remove only known labels, then require a Git diff header immediately.
+    lines = patch.lstrip("\ufeff").splitlines()
+    while lines and (not lines[0].strip() or lines[0].strip().casefold() in {"diff", "patch", "copy", "download"}):
+        lines.pop(0)
+    patch = "\n".join(lines).rstrip("\n") + "\n"
     if not patch.startswith("diff --git "):
         raise PatchError("Expected a unified diff beginning with 'diff --git'.")
     if len(patch.encode("utf-8")) > MAX_PATCH_BYTES:
         raise PatchError("Patch exceeds the 1 MB safety limit.")
     return patch
-
 
 def validate_paths(patch: str) -> int:
     headers = [line for line in patch.splitlines() if line.startswith("diff --git ")]
