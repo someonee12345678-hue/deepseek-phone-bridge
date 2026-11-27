@@ -122,13 +122,27 @@ def verify_private_repo(repo: str, expected_owner: str) -> str:
 
 
 def list_issues(repo: str) -> list[dict[str, Any]]:
-    value = gh_json([
-        "issue", "list", "--repo", repo, "--state", "open", "--limit", "100",
-        "--json", "number,title,body,author",
+    # gh issue list uses GraphQL; use REST so polling avoids that endpoint.
+    pages = gh_json([
+        "api", "--paginate", "--slurp", f"repos/{repo}/issues",
+        "-f", "state=open", "-F", "per_page=100",
     ])
-    if not isinstance(value, list):
-        raise BridgeError("GitHub issue list was not a JSON array.")
-    return value
+    if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+        raise BridgeError("GitHub REST issue list was not a JSON page array.")
+    issues: list[dict[str, Any]] = []
+    for page in pages:
+        for issue in page:
+            # The REST issues endpoint also returns pull requests.
+            if not isinstance(issue, dict) or "pull_request" in issue:
+                continue
+            user = issue.get("user") or {}
+            issues.append({
+                "number": issue.get("number"),
+                "title": issue.get("title"),
+                "body": issue.get("body"),
+                "author": {"login": user.get("login", "") if isinstance(user, dict) else ""},
+            })
+    return issues
 
 
 def existing_result_marker(repo: str, issue_number: int, marker: str) -> bool:
