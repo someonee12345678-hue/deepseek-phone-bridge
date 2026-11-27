@@ -68,7 +68,7 @@ Use one of these title prefixes:
 - `[Claude-Code]` — Claude code patch.
 - `[DeepSeek]` and `[DeepSeek-Code]` remain supported for older requests and installs.
 
-Select the same chatbot in the Android app before watching. The issue author must be the configured owner.
+The bridge writes a provider marker into each prompt. The Android app checks it before sending; if Claude is selected for a DeepSeek issue, or the reverse, it holds the prompt and displays the required provider. The issue author must be the configured owner.
 
 ## Code request behavior
 
