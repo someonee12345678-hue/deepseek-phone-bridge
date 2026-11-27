@@ -76,6 +76,45 @@ response as a comment containing a unique marker, then closes the issue. It
 keeps local inputs/outputs and a private state file so interrupted polls do
 not overwrite requests or post duplicate replies.
 
+## Automated code requests
+
+For text-only requests, keep the title prefix `[DeepSeek]`. For code changes,
+use `[DeepSeek-Code]`; the bridge will ask DeepSeek for one fenced unified
+diff, validate it, apply it on a new branch in the configured local checkout,
+commit and push that branch, and open a **draft** pull request. It closes the
+issue only after the draft PR is created. It does not run chatbot-provided
+commands, run tests, or merge the PR.
+
+The target project must already be cloned in Termux, have a GitHub `origin`,
+be on its default branch, and have a clean worktree. Start the bridge with
+`--code-repo` pointing to that clone:
+
+```sh
+python ~/deepseek-github-bridge/bridge.py \
+  --repo someonee12345678-hue/deepseek-phone-bridge \
+  --owner someonee12345678-hue \
+  --code-repo ~/path/to/your/project
+```
+
+Use a title beginning with `[DeepSeek-Code]`, such as `[DeepSeek-Code] add hello.py`. Its body is:
+
+```text
+DEEPSEEK-PHONE-BRIDGE/1
+
+PROMPT:
+Add a small Python program named hello.py that prints Hello from my phone.
+```
+
+The bridge adds the diff-only output instruction. It saves the app's reply in
+the shared request folder, validates the patch, and opens a draft PR for review.
+A clean, current checkout and GitHub CLI write access to the target repository
+are required. If patch validation or PR creation fails, the issue stays open
+and the error is printed in Termux.
+
+For manual patch review without creating a PR, use `patch_apply.py`. Its
+default mode validates only. The `--apply --branch codex/<name>` options apply
+the patch on a new branch without committing, pushing, or running code.
+
 ## Safety and limitations
 
 - Never use a public repository for prompts or replies. The poller exits if

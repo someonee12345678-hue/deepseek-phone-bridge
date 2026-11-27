@@ -22,6 +22,7 @@ from typing import Any
 
 PROTOCOL = "DEEPSEEK-PHONE-BRIDGE/1"
 TITLE_PREFIX = "[DeepSeek]"
+CODE_TITLE_PREFIX = "[DeepSeek-Code]"
 MAX_COMMENT_BYTES = 60_000
 POLL_SECONDS_DEFAULT = 20
 
@@ -174,14 +175,131 @@ def comment_and_close(repo: str, issue_number: int, prompt: str, input_name: str
     print(f"Issue #{issue_number}: reply posted and job marked complete.")
 
 
+def git_output(repo_path: Path, *args: str, check: bool = True) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_path), *args],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        )
+    except FileNotFoundError as exc:
+        raise BridgeError("Git is not installed in Termux.") from exc
+    if check and proc.returncode:
+        raise BridgeError(proc.stderr.strip() or proc.stdout.strip() or "Git command failed.")
+    return proc.stdout.strip()
+
+
+def repo_slug_from_remote(repo_path: Path) -> str:
+    remote = git_output(repo_path, "remote", "get-url", "origin")
+    match = re.search(r"(?:github\.com[:/])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$", remote)
+    if not match:
+        raise BridgeError("Code target origin must be a GitHub repository URL.")
+    return match.group(1)
+
+
+def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
+                   issue_title: str) -> tuple[str, str]:
+    root = Path(git_output(repo_path, "rev-parse", "--show-toplevel")).resolve()
+    repo_slug = repo_slug_from_remote(root)
+    base = run_gh(["api", f"repos/{repo_slug}", "--jq", ".default_branch"])
+    branch = f"codex/issue-{issue_number}"
+    existing = run_gh(
+        ["pr", "view", branch, "--repo", repo_slug, "--json", "url", "--jq", ".url"],
+        check=False,
+    )
+    if existing.startswith("https://github.com/"):
+        return existing, repo_slug
+
+    current = git_output(root, "branch", "--show-current")
+    if current != base:
+        raise BridgeError(f"Code checkout must be clean and on its default branch ({base}); found {current}.")
+    if git_output(root, "status", "--porcelain"):
+        raise BridgeError("Code checkout has local changes; commit or stash them before patch mode.")
+    remote_branch = git_output(root, "ls-remote", "--heads", "origin", branch)
+    if remote_branch:
+        raise BridgeError(f"Remote branch {branch} already exists but has no visible pull request.")
+
+    patch_tool = Path(__file__).with_name("patch_apply.py")
+    if not patch_tool.is_file():
+        raise BridgeError(f"Patch tool is missing: {patch_tool}")
+    applied = subprocess.run(
+        [sys.executable, str(patch_tool), "--repo", str(root), "--response", str(response_path),
+         "--apply", "--branch", branch],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+    if applied.returncode:
+        detail = applied.stderr.strip() or applied.stdout.strip() or "Patch validation/application failed."
+        raise BridgeError(detail)
+
+    changed = git_output(root, "status", "--porcelain")
+    if not changed:
+        raise BridgeError("Patch produced no changes.")
+    git_output(root, "add", "--all")
+    clean_title = re.sub(r"[^A-Za-z0-9 ._-]", "", issue_title).strip()[:64] or f"issue {issue_number}"
+    git_output(root, "commit", "-m", f"DeepSeek proposal: {clean_title}")
+    git_output(root, "push", "--set-upstream", "origin", branch)
+
+    pr_title = f"[Draft] {clean_title}"[:120]
+    pr_body = (
+        f"Proposed code patch from DeepSeek bridge issue #{issue_number}.\n\n"
+        "The patch was applied on an isolated branch after validation. "
+        "No chatbot-provided commands were executed and no tests were run. "
+        "Review the diff before merging."
+    )
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
+        f.write(pr_body)
+        body_file = Path(f.name)
+    try:
+        pr_url = run_gh([
+            "pr", "create", "--repo", repo_slug, "--draft", "--base", base,
+            "--head", branch, "--title", pr_title, "--body-file", str(body_file),
+        ])
+    finally:
+        body_file.unlink(missing_ok=True)
+    if not pr_url.startswith("https://github.com/"):
+        raise BridgeError("Pull request command returned no GitHub URL.")
+    git_output(root, "switch", base)
+    return pr_url, repo_slug
+
+
+def comment_code_and_close(repo: str, issue_number: int, pr_url: str, state: dict[str, Any],
+                           state_path: Path, input_name: str) -> None:
+    digest = hashlib.sha256(pr_url.encode("utf-8")).hexdigest()[:16]
+    marker = f"<!-- deepseek-phone-bridge-code-result:{issue_number}:{digest} -->"
+    if not existing_result_marker(repo, issue_number, marker):
+        body = (
+            f"Validated code patch applied on a separate branch. Draft PR for review: {pr_url}\n\n"
+            "No chatbot-provided commands were executed. Tests were not run.\n\n" + marker
+        )
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
+            f.write(body)
+            body_file = Path(f.name)
+        try:
+            run_gh(["issue", "comment", str(issue_number), "--repo", repo, "--body-file", str(body_file)])
+        finally:
+            body_file.unlink(missing_ok=True)
+    run_gh(["api", "-X", "PATCH", f"repos/{repo}/issues/{issue_number}", "-f", "state=closed"], check=False)
+    state["jobs"][str(issue_number)] = {
+        "status": "complete",
+        "output": pr_url,
+        "input": input_name,
+    }
+    atomic_json(state_path, state)
+    print(f"Issue #{issue_number}: draft code PR created and issue marked complete: {pr_url}")
+
+
 def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
-                  output_dir: Path, state: dict[str, Any], state_path: Path) -> None:
+                  output_dir: Path, code_repo: Path | None,
+                  state: dict[str, Any], state_path: Path) -> None:
     number = issue.get("number")
     title = issue.get("title") or ""
     author = (issue.get("author") or {}).get("login") or ""
+    code_mode = title.startswith(CODE_TITLE_PREFIX)
     if not isinstance(number, int) or author.casefold() != owner.casefold():
         return
-    if not title.startswith(TITLE_PREFIX):
+    if not (title.startswith(TITLE_PREFIX) or code_mode):
+        return
+    if code_mode and code_repo is None:
+        print(f"Issue #{number}: code mode needs --code-repo; no prompt was dispatched.")
         return
     prompt = parse_prompt(issue.get("body") or "")
     if prompt is None:
@@ -193,9 +311,14 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     if current.get("status") == "complete":
         return
     input_name = make_input_name(number)
-    input_path = input_dir / input_name
+    if code_mode:
+        prompt = (
+            prompt.rstrip()
+            + "\n\nReturn exactly one fenced diff block marked diff, containing a standard Git unified diff. "
+            "Do not include prose, shell commands, or anything outside the diff block."
+        )
     expected = prompt.rstrip() + "\n"
-    # Match the app's hash over the exact bytes it reads from the input file.
+    input_path = input_dir / input_name
     response_path = output_dir / output_name(input_name, expected)
     if input_path.exists():
         existing = input_path.read_text(encoding="utf-8", errors="replace")
@@ -224,9 +347,18 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
         "output": response_path.name,
     }
     atomic_json(state_path, state)
-    if response_path.is_file():
+    if not response_path.is_file():
+        return
+    if code_mode:
+        try:
+            assert code_repo is not None
+            pr_url, target_repo = create_code_pr(code_repo, response_path, number, title)
+        except (BridgeError, OSError) as exc:
+            print(f"Issue #{number}: code patch held for review: {exc}")
+            return
+        comment_code_and_close(repo, number, pr_url, state, state_path, input_name)
+    else:
         comment_and_close(repo, number, prompt, input_name, response_path, state, state_path)
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -237,6 +369,8 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=None,
                         help="optional separate reply folder; defaults to --input")
     parser.add_argument("--state", type=Path, default=Path.home() / ".deepseek_phone_bridge_state.json")
+    parser.add_argument("--code-repo", type=Path, default=None,
+                        help="local clean GitHub checkout used only for [DeepSeek-Code] issues")
     parser.add_argument("--poll", type=int, default=POLL_SECONDS_DEFAULT)
     parser.add_argument("--once", action="store_true", help="perform one poll and exit")
     args = parser.parse_args()
@@ -246,6 +380,11 @@ def main() -> int:
         parser.error("--poll must be at least 5 seconds")
     if args.output is None:
         args.output = args.input
+    args.input = args.input.expanduser()
+    args.output = args.output.expanduser()
+    args.state = args.state.expanduser()
+    if args.code_repo is not None:
+        args.code_repo = args.code_repo.expanduser()
     repo_owner = args.repo.split("/", 1)[0]
     if repo_owner.casefold() != args.owner.casefold():
         parser.error("--owner must match the owner portion of --repo")
@@ -253,12 +392,13 @@ def main() -> int:
     try:
         identity = verify_private_repo(args.repo, args.owner)
         print(f"Authenticated as {identity}; private repo verified: {args.repo}.")
-        print("Bridge forwards issue text only. It never runs issue content as code.")
+        print("Text issues return replies; [DeepSeek-Code] issues apply validated diff data and open draft PRs. No chatbot commands are executed.")
         state = read_state(args.state)
         while True:
             try:
                 for issue in sorted(list_issues(args.repo), key=lambda x: x.get("number", 0)):
-                    process_issue(issue, args.repo, args.owner, args.input, args.output, state, args.state)
+                    process_issue(issue, args.repo, args.owner, args.input, args.output,
+                                  args.code_repo, state, args.state)
             except BridgeError as exc:
                 print(f"Poll warning: {exc}", file=sys.stderr)
             if args.once:
