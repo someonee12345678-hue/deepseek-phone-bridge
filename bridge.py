@@ -332,6 +332,8 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
             + "\n\nReturn exactly one fenced diff block marked diff, containing a standard Git unified diff. "
             "Do not include prose, shell commands, or anything outside the diff block."
         )
+    provider = "Claude" if title.startswith(("[Claude]", "[Claude-Code]")) else "DeepSeek"
+    prompt = f"PHONE-CHAT-PROVIDER: {provider}\n\n" + prompt
     expected = prompt.rstrip() + "\n"
     input_path = input_dir / input_name
     response_path = output_dir / output_name(input_name, expected)
