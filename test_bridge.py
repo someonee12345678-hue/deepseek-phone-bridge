@@ -1,0 +1,91 @@
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import bridge
+
+
+TARGET = "someonee12345678-hue/apccs"
+QUEUE = "someonee12345678-hue/example-private-queue"
+
+
+class RoutingTests(unittest.TestCase):
+    def test_target_required_and_allowlisted(self):
+        for header in ("", "TARGET: example/apccs\n", f"TARGET: {TARGET}\nTARGET: {TARGET}\n"):
+            with self.subTest(header=header):
+                self.assertIsNone(bridge.code_headers(header + "PROMPT:\nTARGET: " + TARGET)[0])
+
+    def test_file_paths_and_ready(self):
+        self.assertEqual(
+            bridge.code_headers(f"TARGET: {TARGET}\nFILES: a.py, b.py\nREADY: yes\nPROMPT:\nEdit"),
+            (TARGET, ["a.py", "b.py"], True),
+        )
+        with self.assertRaises(bridge.BridgeError):
+            bridge.code_headers(f"TARGET: {TARGET}\nFILES: ../secret\nPROMPT:\nEdit")
+
+    def test_file_context_and_routed_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout = root / "apccs"
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            (checkout / "example.py").write_text("value = 1\n", encoding="utf-8")
+            bridge.git_output(checkout, "add", "example.py")
+            bridge.git_output(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "Fixture")
+            head = bridge.git_output(checkout, "rev-parse", "HEAD")
+            issue = {"number": 99, "title": "[DeepSeek-Code] fixture",
+                     "author": {"login": "example"},
+                     "body": f"{bridge.PROTOCOL}\nTARGET: {TARGET}\nFILES: example.py, new.py\nPROMPT:\nEdit"}
+            state = {"schema": 1, "jobs": {}}
+            with patch.object(bridge, "prepare_target", return_value=(checkout, head)), \
+                 patch.object(bridge, "report_code_state"):
+                bridge.process_issue(issue, QUEUE, "example", root, root, None, state, root / "state.json")
+                prompt = (root / "gh-issue-99.txt").read_text()
+                self.assertIn("value = 1", prompt)
+                self.assertIn('"path": "new.py", "status": "NEW"', prompt)
+                self.assertEqual(state["jobs"]["99"]["route"]["head"], head)
+
+    def test_patch_and_pr_use_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            calls = []
+
+            def git(path, *args, **kwargs):
+                self.assertEqual(path, root)
+                return {("rev-parse", "--show-toplevel"): str(root),
+                        ("remote", "get-url", "origin"): f"https://github.com/{TARGET}.git",
+                        ("branch", "--show-current"): "main",
+                        ("rev-parse", "HEAD"): "fixture"}.get(args, "")
+
+            def gh(args, **kwargs):
+                calls.append(args)
+                if args[0] == "api":
+                    return "main"
+                if args[:2] == ["pr", "create"]:
+                    return f"https://github.com/{TARGET}/pull/99"
+                return ""
+
+            for ready in (False, True):
+                calls.clear()
+                with patch.object(bridge, "git_output", side_effect=git) as git_mock, \
+                     patch.object(bridge, "run_gh", side_effect=gh), \
+                     patch.object(bridge.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as runner:
+                    git_mock.side_effect = lambda path, *args, **kw: (
+                        " M example.py" if args == ("status", "--porcelain") and runner.called
+                        else git(path, *args, **kw)
+                    )
+                    url, target = bridge.create_code_pr(
+                        root, root / "reply", 99, "fixture", queue_repo=QUEUE,
+                        target=TARGET, pinned_head="fixture", ready=ready,
+                    )
+                    self.assertEqual(target, TARGET)
+                    self.assertEqual(url, f"https://github.com/{TARGET}/pull/99")
+                    self.assertEqual(runner.call_args.args[0][3], str(root))
+                    self.assertEqual(calls[-1][2:4], ["--repo", TARGET])
+                    self.assertEqual("--draft" in calls[-1], not ready)
+                    self.assertIn("deepseek/99", calls[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()

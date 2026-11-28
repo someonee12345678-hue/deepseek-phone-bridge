@@ -7,7 +7,7 @@ This project connects a private GitHub Issues queue to a phone folder agent. The
 - A private bridge repository, such as `someonee12345678-hue/deepseek-phone-bridge`.
 - Termux with `gh` authenticated as the allowed issue owner and Python installed.
 - The Android Chatbot Folder Agent open, signed in to the selected chatbot, and watching the shared prompts/replies folder.
-- For code requests, a separate clean clone of the project to change, supplied with `--code-repo`.
+- DeepSeek code requests use one managed checkout per approved target. Claude code requests still use `--code-repo`.
 
 The bridge only accepts owner-authored issues in its protocol. It does not execute issue text or chatbot output as shell commands.
 
@@ -40,7 +40,7 @@ python ~/deepseek-github-bridge/bridge.py \
   --owner someonee12345678-hue
 ```
 
-For code requests, clone the target project separately, keep it clean on its default branch, and pass that path:
+For Claude code requests, clone the target project separately, keep it clean on its default branch, and pass that path:
 
 ```sh
 python ~/deepseek-github-bridge/bridge.py \
@@ -72,7 +72,7 @@ The bridge writes a provider marker into each prompt. The Android app checks it 
 
 ## Code request behavior
 
-For a `-Code` issue, the bridge adds an instruction asking the selected chatbot for one fenced unified diff. It validates that diff, applies it on a dedicated local branch in the separate `--code-repo` checkout, commits and pushes the branch, and opens a **draft pull request** in the target repository. It never runs chatbot-provided commands, runs tests, or merges the PR. Review the diff and test the project separately before merging.
+For a `[Claude-Code]` issue, the bridge adds an instruction asking the selected chatbot for one fenced unified diff. It validates that diff, applies it on a dedicated local branch in the separate `--code-repo` checkout, commits and pushes the branch, and opens a **draft pull request** in the target repository. It never runs chatbot-provided commands, runs tests, or merges the PR. Review the diff and test the project separately before merging.
 
 If validation, commit, push, or PR creation fails, the issue stays open and the patch is held for review. The target clone must be on its default branch and have no local changes. Configure a Git author name and email in that clone before the first code request.
 
@@ -94,3 +94,36 @@ bash ~/deepseek-github-bridge/phone-agent/build-on-termux.sh
 ```
 
 The APK keeps the existing Android application ID so it can install as an update. Claude sign-in and response extraction need a phone-side check after install; this repository change alone cannot verify the live Claude web UI.
+
+## DeepSeek code requests (0.4.9)
+
+Use the updated Termux poller and Android app. Title the private queue issue
+`[DeepSeek-Code] Short description`. Put routing lines before `PROMPT:`:
+
+```text
+DEEPSEEK-PHONE-BRIDGE/1
+TARGET: someonee12345678-hue/apccs
+FILES: examples/sample.py, examples/new_sample.py
+
+PROMPT:
+Describe the specific change here.
+```
+
+Allowed targets under `someonee12345678-hue` are `apccs`, `uclrcde`,
+`omniguide`, and `corolla-obd`. Missing or invalid targets are refused.
+The poller clones each target on first use under `~/.phone-bridge-checkouts`
+(override with `--checkouts`) and fast-forwards a clean default branch before
+preparing a job. Configure a Git author for commits.
+
+List up to 32 distinct comma-separated paths. The poller reads only regular
+tracked UTF-8 text from the pinned Git commit, marks absent paths as NEW,
+and refuses context over 48,000 UTF-8 bytes including JSON framing. Listed
+content is sent to DeepSeek. Keep credentials and private case data out of
+requests and listed files.
+
+The patch goes to `deepseek/<issue-number>` and a PR in the selected target.
+The PR links back to the queue issue. It is a draft by default. Add
+`READY: yes` before `PROMPT:` to request a review-ready PR. The target's
+existing checks and merge rules then apply. Job updates go to the originating
+queue issue. Edit routing before pickup; use a new issue if routing needs to
+change after pickup.
