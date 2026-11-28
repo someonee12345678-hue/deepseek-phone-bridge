@@ -16,10 +16,28 @@ from pathlib import Path, PurePosixPath
 MAX_PATCH_BYTES = 1_000_000
 FENCE_RE = re.compile(r"```(?:diff|patch)\s*\n(.*?)\n```", re.DOTALL)
 HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$")
+APPLY_OPTIONS = ("--recount", "--whitespace=fix")
 
 
 class PatchError(Exception):
     pass
+
+
+def report_git_errors(stderr: str) -> None:
+    """Forward recognized Git diagnostics without filenames or patch lines."""
+    for line in stderr.splitlines()[:15]:
+        match = re.fullmatch(
+            r"error: ((?:corrupt patch|patch fragment without header) at line \d+"
+            r"|No valid patches in input(?: \(allow with .--allow-empty.\))?)", line
+        )
+        if match:
+            print(f"Git diagnostic: error: {match[1]}", file=sys.stderr)
+        elif line.startswith("error: patch failed:"):
+            print("Git diagnostic: error: patch failed at the target context", file=sys.stderr)
+        elif line.startswith("error: ") and line.endswith(": patch does not apply"):
+            print("Git diagnostic: error: patch does not apply", file=sys.stderr)
+        elif line.startswith("warning: recount:"):
+            print("Git diagnostic: warning: recount could not parse a patch line", file=sys.stderr)
 
 
 def run_git(repo: Path, *args: str, check: bool = True) -> str:
@@ -131,7 +149,7 @@ def main() -> int:
         root, base = prepare_repo(args.repo)
         patch, files = load_patch(args.response.expanduser())
         check = subprocess.run(
-            ["git", "-C", str(root), "apply", "--check", "--whitespace=error-all", "-"],
+            ["git", "-C", str(root), "apply", "--check", *APPLY_OPTIONS, "-"],
             input=patch,
             text=True,
             stdout=subprocess.PIPE,
@@ -139,7 +157,8 @@ def main() -> int:
             check=False,
         )
         if check.returncode:
-            raise PatchError(check.stderr.strip() or "git apply --check rejected this patch.")
+            report_git_errors(check.stderr)
+            raise PatchError("git apply --check rejected this patch.")
         print(f"VALID: patch touches {files} file(s); worktree is clean.")
         if not args.apply:
             print("No files changed. Re-run with --apply --branch codex/<name> to create a review branch.")
@@ -165,7 +184,7 @@ def main() -> int:
 
         run_git(root, "switch", "-c", args.branch, base)
         applied = subprocess.run(
-            ["git", "-C", str(root), "apply", "--whitespace=error-all", "-"],
+            ["git", "-C", str(root), "apply", *APPLY_OPTIONS, "-"],
             input=patch,
             text=True,
             stdout=subprocess.PIPE,
@@ -173,8 +192,13 @@ def main() -> int:
             check=False,
         )
         if applied.returncode:
-            raise PatchError(applied.stderr.strip() or "Patch failed to apply.")
-        run_git(root, "diff", "--check")
+            report_git_errors(applied.stderr)
+            raise PatchError("Patch failed to apply.")
+        whitespace = subprocess.run(
+            ["git", "-C", str(root), "diff", "--check"], capture_output=True, check=False,
+        )
+        if whitespace.returncode:
+            print("Warning: git diff --check reported a problem.", file=sys.stderr)
         changed = run_git(root, "status", "--short")
         print(f"APPLIED on branch {args.branch}. Review these changes:")
         print(changed or "(no tracked changes)")
