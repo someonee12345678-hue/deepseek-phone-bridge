@@ -127,3 +127,11 @@ The PR links back to the queue issue. It is a draft by default. Add
 existing checks and merge rules then apply. Job updates go to the originating
 queue issue. Edit routing before pickup; use a new issue if routing needs to
 change after pickup.
+
+## Owner-requested APK builds
+
+After a successful manual Termux setup build, start the poller from the reviewed bridge checkout with `--enable-apk-build`. Use one poller per state file. The local checkout revision is approved when the worker starts. Queue jobs cannot select a revision, command, path, or another repository.
+
+In the private queue, an owner-authored issue titled exactly `[Build-APK]` with body `PHONE-BRIDGE-BUILD-APK/1` builds that revision. The worker posts the result, Downloads filename, source commit and checksum. Build logs stay on the phone. The installer is opened by the Owner after checking the receipt. APK signature verification does not check compatibility with an existing install.
+
+Interrupted jobs are held. Check the receipt, Downloads, and local log before requesting another build. The app watcher is not needed for APK builds; Termux must stay running. To disable the lane, restart the poller without the flag.

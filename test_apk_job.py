@@ -1,0 +1,65 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import apk_job
+import bridge
+
+
+HEAD = "a" * 40
+
+
+class ApkJobTests(unittest.TestCase):
+    def test_pinned_build_publishes_verified_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            commands = []
+
+            def step(args, cwd, log, **kwargs):
+                commands.append(args)
+                if args[0] == "bash":
+                    apk = cwd / apk_job.APK_PATH
+                    apk.parent.mkdir(parents=True)
+                    apk.write_bytes(b"fixture APK")
+
+            with patch.object(apk_job, "run_step", side_effect=step):
+                result = apk_job.build_apk(root, HEAD, 9, root, root)
+            self.assertEqual(commands[1][-1], HEAD)
+            self.assertEqual(commands[2], ["bash", "phone-agent/build-on-termux.sh"])
+            self.assertEqual(commands[3][:2], ["apksigner", "verify"])
+            self.assertIn("SHA-256:", result)
+            self.assertEqual((root / f"ChatbotFolderAgent-{HEAD[:10]}-issue-9.apk").read_bytes(), b"fixture APK")
+
+    def test_only_owner_exact_body_and_opt_in_can_build_and_retries_do_not_rebuild(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = {"schema": 1, "jobs": {}}
+            issue = {"number": 9, "body": apk_job.BUILD_BODY, "author": {"login": "owner"}}
+            with patch.object(bridge, "report_code_state"), \
+                 patch.object(bridge, "build_apk", return_value="fixture result") as build:
+                for bad, revision in (({**issue, "author": {"login": "stranger"}}, HEAD),
+                                      ({**issue, "body": "arbitrary"}, HEAD), (issue, None)):
+                    bridge.process_apk_issue(bad, "example/queue", "owner", state,
+                                             root / "state.json", root, revision)
+                build.assert_not_called()
+                for _ in range(2):
+                    bridge.process_apk_issue(issue, "example/queue", "owner", state,
+                                             root / "state.json", root, HEAD)
+                build.assert_called_once()
+                self.assertEqual(state["jobs"]["9"]["status"], "complete")
+
+    def test_interrupted_job_is_held(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = {"schema": 1, "jobs": {"9": {"kind": "apk", "status": "running"}}}
+            issue = {"number": 9, "body": apk_job.BUILD_BODY, "author": {"login": "owner"}}
+            with patch.object(bridge, "report_code_state"), patch.object(bridge, "build_apk") as build:
+                bridge.process_apk_issue(issue, "example/queue", "owner", state,
+                                         root / "state.json", root, HEAD)
+                build.assert_not_called()
+            self.assertEqual(state["jobs"]["9"]["status"], "interrupted")
+
+
+if __name__ == "__main__":
+    unittest.main()

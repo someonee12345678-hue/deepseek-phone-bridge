@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import fcntl
 import json
 import os
 import re
@@ -18,6 +19,9 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+
+from apk_job import ApkBuildError, BUILD_BODY, BUILD_TITLE, build_apk, verify_source
 
 
 PROTOCOL = "DEEPSEEK-PHONE-BRIDGE/1"
@@ -509,6 +513,41 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     else:
         comment_and_close(repo, number, prompt, input_name, response_path, state, state_path)
 
+def process_apk_issue(issue, repo, owner, state, state_path, source, approved_head):
+    number = issue.get("number")
+    if type(number) is not int or number < 1:
+        return
+    if (issue.get("author") or {}).get("login", "").casefold() != owner.casefold():
+        return
+    if (issue.get("body") or "").strip() != BUILD_BODY:
+        report_code_state(repo, number, "apk-invalid", "Build request refused: unexpected body.")
+        return
+    if approved_head is None:
+        return
+    key = str(number)
+    prior = state["jobs"].get(key, {})
+    if prior.get("kind") == "apk":
+        if prior.get("status") == "running":
+            prior.update(status="interrupted", result="Build interrupted. Check Downloads and the local log before requesting a new build.")
+            atomic_json(state_path, state)
+        report_code_state(repo, number, "apk-result", prior["result"])
+        return
+    report_code_state(repo, number, "apk-start", f"Building APK from locally approved revision {approved_head}.")
+    state["jobs"][key] = {"kind": "apk", "status": "running"}
+    atomic_json(state_path, state)
+    try:
+        result = build_apk(source, approved_head, number, state_path.parent,
+                           Path.home() / "storage/downloads")
+        status = "complete"
+    except (ApkBuildError, OSError) as exc:
+        status = "failed"
+        detail = str(exc) if isinstance(exc, ApkBuildError) else "Local file operation failed."
+        result = f"APK build failed: {detail} Local log, if created: apk-build-{number}.log."
+    state["jobs"][key].update(status=status, result=result)
+    atomic_json(state_path, state)
+    report_code_state(repo, number, "apk-result", result)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="private GitHub repo, owner/name")
@@ -523,6 +562,8 @@ def main() -> int:
     parser.add_argument("--checkouts", type=Path, default=Path.home() / ".phone-bridge-checkouts",
                         help="parent directory for automatically managed DeepSeek target clones")
     parser.add_argument("--poll", type=int, default=POLL_SECONDS_DEFAULT)
+    parser.add_argument("--enable-apk-build", action="store_true",
+                        help="allow owner APK requests for the Git revision loaded at startup")
     parser.add_argument("--once", action="store_true", help="perform one poll and exit")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repo):
@@ -544,10 +585,21 @@ def main() -> int:
         identity = verify_private_repo(args.repo, args.owner)
         print(f"Authenticated as {identity}; private repo verified: {args.repo}.")
         print("Chat issues return replies; [DeepSeek-Code] and [Claude-Code] issues apply validated diff data and open draft PRs. No chatbot commands are executed.")
+        source = Path(__file__).resolve().parent
+        approved_head = verify_source(source) if args.enable_apk_build else None
+        args.state.parent.mkdir(parents=True, exist_ok=True)
+        lease = args.state.with_suffix(args.state.suffix + ".lock").open("a")
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise BridgeError("Another poller is using this state file.") from exc
         state = read_state(args.state)
         while True:
             try:
                 for issue in sorted(list_issues(args.repo), key=lambda x: x.get("number", 0)):
+                    if (issue.get("title") or "").strip() == BUILD_TITLE:
+                        process_apk_issue(issue, args.repo, args.owner, state, args.state, source, approved_head)
+                        continue
                     process_issue(issue, args.repo, args.owner, args.input, args.output,
                                   args.code_repo, state, args.state, args.checkouts.expanduser())
             except BridgeError as exc:
@@ -555,7 +607,7 @@ def main() -> int:
             if args.once:
                 return 0
             time.sleep(args.poll)
-    except BridgeError as exc:
+    except (BridgeError, ApkBuildError, OSError) as exc:
         print(f"Bridge stopped: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
