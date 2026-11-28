@@ -22,11 +22,17 @@ from typing import Any
 
 
 from apk_job import ApkBuildError, BUILD_BODY, BUILD_TITLE, build_apk, verify_source
+from job_protocol import (
+    CODE_TITLE_PREFIX as GENERIC_CODE_TITLE_PREFIX,
+    TEXT_TITLE_PREFIX as GENERIC_TEXT_TITLE_PREFIX,
+    ProtocolError,
+    parse_generic_job,
+)
 
 
 PROTOCOL = "DEEPSEEK-PHONE-BRIDGE/1"
-TEXT_TITLE_PREFIXES = ("[DeepSeek]", "[Claude]")
-CODE_TITLE_PREFIXES = ("[DeepSeek-Code]", "[Claude-Code]")
+TEXT_TITLE_PREFIXES = ("[DeepSeek]", "[Claude]", GENERIC_TEXT_TITLE_PREFIX.rstrip())
+CODE_TITLE_PREFIXES = ("[DeepSeek-Code]", "[Claude-Code]", GENERIC_CODE_TITLE_PREFIX.rstrip())
 MAX_COMMENT_BYTES = 60_000
 TARGET_OWNER = "someonee12345678-hue"
 TARGET_NAMES = {"apccs", "uclrcde", "omniguide", "corolla-obd"}
@@ -266,6 +272,30 @@ def verify_private_repo(repo: str, expected_owner: str) -> str:
             f"Repository {repo} reports visibility {visibility!r}; this bridge requires a private repo."
         )
     return identity
+
+
+def issue_author_has_write_access(repo: str, author: str, owner: str) -> bool:
+    """Allow the owner or a GitHub collaborator with write-level queue access.
+
+    Inputs: private queue repository, issue author login, and configured owner.
+    Outputs: True when the author is the owner or GitHub reports write/maintain/admin.
+    Errors: none; malformed identities and permission lookup failures fail closed.
+    """
+    if not isinstance(author, str) or not isinstance(owner, str):
+        return False
+    if author.casefold() == owner.casefold():
+        return True
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,39}", author):
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        return False
+    try:
+        permission = run_gh([
+            "api", f"repos/{repo}/collaborators/{author}/permission", "--jq", ".permission"
+        ])
+    except BridgeError:
+        return False
+    return permission in {"write", "maintain", "admin"}
 
 
 def list_issues(repo: str) -> list[dict[str, Any]]:
@@ -600,18 +630,36 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     author = (issue.get("author") or {}).get("login") or ""
     code_mode = title.startswith(CODE_TITLE_PREFIXES)
     text_mode = title.startswith(TEXT_TITLE_PREFIXES)
-    if not isinstance(number, int) or author.casefold() != owner.casefold():
+    generic_job = title.startswith((GENERIC_TEXT_TITLE_PREFIX.rstrip(),
+                                    GENERIC_CODE_TITLE_PREFIX.rstrip()))
+    generic_code = title.startswith(GENERIC_CODE_TITLE_PREFIX.rstrip())
+    if not isinstance(number, int):
         return
     if not (text_mode or code_mode):
         return
-    routed = title.startswith("[DeepSeek-Code]")
+    if not issue_author_has_write_access(repo, author, owner):
+        print(f"Issue #{number}: refused; author lacks write access to the bridge queue.")
+        return
+    routed = title.startswith("[DeepSeek-Code]") or generic_code
     if code_mode and not routed and code_repo is None:
         print(f"Issue #{number}: code mode needs --code-repo; no prompt was dispatched.")
         return
-    prompt = parse_prompt(issue.get("body") or "")
-    if prompt is None:
-        print(f"Issue #{number}: ignored; missing {PROTOCOL} / PROMPT header.")
-        return
+    generic_data = None
+    if generic_job:
+        try:
+            generic_data = parse_generic_job(title, issue.get("body") or "")
+        except ProtocolError as exc:
+            if generic_code:
+                report_code_state(repo, number, "invalid-job", f"Rejected job: {exc}")
+            else:
+                print(f"Issue #{number}: rejected generic job: {exc}")
+            return
+        prompt = generic_data["prompt"]
+    else:
+        prompt = parse_prompt(issue.get("body") or "")
+        if prompt is None:
+            print(f"Issue #{number}: ignored; missing {PROTOCOL} / PROMPT header.")
+            return
 
     key = str(number)
     current = state["jobs"].get(key, {})
@@ -621,7 +669,12 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     route = {}
     if routed:
         try:
-            target, paths, ready = code_headers(issue.get("body") or "")
+            if generic_data is not None:
+                target, paths, ready = (
+                    generic_data["target"], generic_data["files"], generic_data["ready"]
+                )
+            else:
+                target, paths, ready = code_headers(issue.get("body") or "")
             if target is None:
                 report_code_state(repo, number, "invalid-target", "No valid TARGET line")
                 return
@@ -653,7 +706,8 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
             + "\n\nReturn exactly one fenced diff block marked diff, containing a standard Git unified diff. "
             "Do not include prose, shell commands, or anything outside the diff block."
         )
-    provider = "Claude" if title.startswith(("[Claude]", "[Claude-Code]")) else "DeepSeek"
+    provider = (generic_data["provider"] if generic_data is not None else
+                "Claude" if title.startswith(("[Claude]", "[Claude-Code]")) else "DeepSeek")
     prompt = f"PHONE-CHAT-PROVIDER: {provider}\n\n" + prompt
     expected = prompt.rstrip() + "\n"
     input_path = input_dir / input_name
@@ -692,7 +746,7 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     atomic_json(state_path, state)
     sent_path = output_dir / response_path.name.replace(".response.txt", ".sent")
     if routed and (sent_path.is_file() or response_path.is_file()):
-        report_code_state(repo, number, "sent", "Sent to DeepSeek.")
+        report_code_state(repo, number, "sent", f"Sent to {provider}.")
     if not response_path.is_file():
         return
     if code_mode:
