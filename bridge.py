@@ -41,6 +41,37 @@ class BridgeError(RuntimeError):
     pass
 
 
+class PublishError(BridgeError):
+    """A public-safe failure stage, without raw command output."""
+
+
+def publish_step(stage, action, *args, **kwargs):
+    try:
+        return action(*args, **kwargs)
+    except (BridgeError, OSError, subprocess.SubprocessError) as exc:
+        raise PublishError(stage) from exc
+
+
+def publish_smoke_reply(checkout, response, number, title, queue_repo, pinned_head):
+    if not re.fullmatch(r"[0-9a-f]{40}", pinned_head):
+        raise PublishError("Verify pinned source")
+    if repo_slug_from_remote(checkout) != SMOKE_TARGET:
+        raise PublishError("Verify target origin")
+    with tempfile.TemporaryDirectory(prefix="phone-bridge-smoke-") as directory:
+        work = Path(directory)
+        fresh = work / "checkout"
+        publish_step("Prepare isolated checkout", git_output, work,
+                     "clone", "--local", "--no-hardlinks", "--no-checkout",
+                     "--", str(checkout.resolve()), str(fresh))
+        publish_step("Set test origin", git_output, fresh, "remote", "set-url", "origin",
+                     f"https://github.com/{SMOKE_TARGET}.git")
+        base = publish_step("Read default branch", run_gh,
+                            ["api", f"repos/{SMOKE_TARGET}", "--jq", ".default_branch"])
+        publish_step("Load pinned source", git_output, fresh, "switch", "-C", base, pinned_head)
+        return create_code_pr(fresh, response, number, title, queue_repo=queue_repo,
+                              target=SMOKE_TARGET, pinned_head=pinned_head)
+
+
 def run_gh(args: list[str], *, check: bool = True) -> str:
     try:
         proc = subprocess.run(
@@ -329,7 +360,10 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
         raise BridgeError("Code checkout has local changes; commit or stash them before patch mode.")
     if pinned_head and git_output(root, "rev-parse", "HEAD") != pinned_head:
         raise BridgeError("Target checkout changed since the prompt was prepared.")
-    remote_branch = git_output(root, "ls-remote", "--heads", "origin", branch)
+    push_config = ("-c", "credential.helper=", "-c",
+                   "credential.helper=!gh auth git-credential") if target == SMOKE_TARGET else ()
+    remote_branch = publish_step("Check remote review branch", git_output, root,
+                                 *push_config, "ls-remote", "--heads", "origin", branch)
     if remote_branch:
         raise BridgeError(f"Remote branch {branch} already exists but has no visible pull request.")
 
@@ -342,18 +376,21 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
         text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
     )
     if applied.returncode:
-        detail = applied.stderr.strip() or applied.stdout.strip() or "Patch validation/application failed."
-        raise BridgeError(detail)
+        raise PublishError("Validate or apply the saved patch")
 
     changed = git_output(root, "status", "--porcelain")
     if target == SMOKE_TARGET and changed != f"?? {SMOKE_PROOF}":
         raise BridgeError("Smoke test patch may only add the synthetic proof file.")
     if not changed:
         raise BridgeError("Patch produced no changes.")
-    git_output(root, "add", "--all")
+    publish_step("Stage patch files", git_output, root, "add", "--all")
     clean_title = re.sub(r"[^A-Za-z0-9 ._-]", "", issue_title).strip()[:64] or f"issue {issue_number}"
-    git_output(root, "commit", "-m", f"Chatbot proposal: {clean_title}")
-    git_output(root, "push", "--set-upstream", "origin", branch)
+    author = ("-c", "user.name=Phone Bridge Smoke Test",
+              "-c", "user.email=phone-bridge-smoke@example.invalid") if target == SMOKE_TARGET else ()
+    publish_step("Commit patch", git_output, root, *author, "commit", "-m",
+                 f"Chatbot proposal: {clean_title}")
+    publish_step("Push review branch", git_output, root, *push_config,
+                 "push", "--set-upstream", "origin", branch)
 
     pr_title = (clean_title if ready else f"[Draft] {clean_title}")[:120]
     queue_link = f"https://github.com/{queue_repo}/issues/{issue_number}" if queue_repo else f"#{issue_number}"
@@ -367,7 +404,7 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
         f.write(pr_body)
         body_file = Path(f.name)
     try:
-        pr_url = run_gh([
+        pr_url = publish_step("Open pull request", run_gh, [
             "pr", "create", "--repo", repo_slug, *([] if ready else ["--draft"]), "--base", base,
             "--head", branch, "--title", pr_title, "--body-file", str(body_file),
         ])
@@ -507,16 +544,22 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     if code_mode:
         try:
             assert code_repo is not None
-            pr_url, target_repo = create_code_pr(
-                code_repo, response_path, number, title, queue_repo=repo,
-                target=route.get("target", ""), pinned_head=route.get("head", ""),
-                ready=route.get("ready", False),
-            )
+            if route.get("target") == SMOKE_TARGET:
+                pr_url, target_repo = publish_smoke_reply(
+                    code_repo, response_path, number, title, repo, route["head"],
+                )
+            else:
+                pr_url, target_repo = create_code_pr(
+                    code_repo, response_path, number, title, queue_repo=repo,
+                    target=route.get("target", ""), pinned_head=route.get("head", ""),
+                    ready=route.get("ready", False),
+                )
             if routed:
                 report_code_state(repo, number, "applied", f"Diff applied in {target_repo}.")
         except (BridgeError, OSError) as exc:
             if routed:
-                report_code_state(repo, number, "failed", "Failed to validate or publish the patch in the target checkout. Patch held for local review.")
+                stage = str(exc) if isinstance(exc, PublishError) else "Check target checkout or branch state"
+                report_code_state(repo, number, "failed", f"{stage} failed. Saved reply held for recovery.")
             else:
                 print(f"Issue #{number}: code patch held for review: {exc}")
             return

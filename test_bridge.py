@@ -12,6 +12,41 @@ QUEUE = "someonee12345678-hue/example-private-queue"
 
 
 class RoutingTests(unittest.TestCase):
+    def test_smoke_recovery_preserves_dirty_original(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout = root / "original"
+            subprocess.run(["git", "init", "-q", "-b", "main", str(checkout)], check=True)
+            bridge.git_output(checkout, "remote", "add", "origin", f"https://github.com/{bridge.SMOKE_TARGET}.git")
+            bridge.git_output(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                              "commit", "--allow-empty", "-qm", "Fixture")
+            head = bridge.git_output(checkout, "rev-parse", "HEAD")
+            bridge.git_output(checkout, "switch", "-c", "deepseek/19")
+            (checkout / "held.txt").write_text("held", encoding="utf-8")
+            response = root / "saved.response.txt"
+            response.write_text("saved reply", encoding="utf-8")
+
+            def check(fresh, saved, number, title, **kwargs):
+                self.assertNotEqual(fresh, checkout)
+                self.assertEqual(saved, response)
+                self.assertEqual(bridge.git_output(fresh, "branch", "--show-current"), "main")
+                self.assertEqual(bridge.git_output(fresh, "rev-parse", "HEAD"), head)
+                self.assertFalse((fresh / "held.txt").exists())
+                return "fixture PR", bridge.SMOKE_TARGET
+
+            with patch.object(bridge, "run_gh", return_value="main"), \
+                 patch.object(bridge, "create_code_pr", side_effect=check):
+                self.assertEqual(bridge.publish_smoke_reply(checkout, response, 19, "fixture",
+                                                           QUEUE, head)[0], "fixture PR")
+            self.assertEqual((checkout / "held.txt").read_text(), "held")
+            self.assertEqual(bridge.git_output(checkout, "branch", "--show-current"), "deepseek/19")
+
+    def test_publish_failure_reports_stage_without_command_output(self):
+        def fail():
+            raise bridge.BridgeError("raw command output")
+        with self.assertRaisesRegex(bridge.PublishError, "^Push review branch$"):
+            bridge.publish_step("Push review branch", fail)
+
     def test_real_patch_tool_accepts_routed_branch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
