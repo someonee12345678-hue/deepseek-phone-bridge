@@ -22,11 +22,17 @@ from typing import Any
 
 
 from apk_job import ApkBuildError, BUILD_BODY, BUILD_TITLE, build_apk, verify_source
+from job_protocol import (
+    CODE_TITLE_PREFIX as GENERIC_CODE_TITLE_PREFIX,
+    TEXT_TITLE_PREFIX as GENERIC_TEXT_TITLE_PREFIX,
+    ProtocolError,
+    parse_generic_job,
+)
 
 
 PROTOCOL = "DEEPSEEK-PHONE-BRIDGE/1"
-TEXT_TITLE_PREFIXES = ("[DeepSeek]", "[Claude]")
-CODE_TITLE_PREFIXES = ("[DeepSeek-Code]", "[Claude-Code]")
+TEXT_TITLE_PREFIXES = ("[DeepSeek]", "[Claude]", GENERIC_TEXT_TITLE_PREFIX.rstrip())
+CODE_TITLE_PREFIXES = ("[DeepSeek-Code]", "[Claude-Code]", GENERIC_CODE_TITLE_PREFIX.rstrip())
 MAX_COMMENT_BYTES = 60_000
 TARGET_OWNER = "someonee12345678-hue"
 TARGET_NAMES = {"apccs", "uclrcde", "omniguide", "corolla-obd"}
@@ -35,6 +41,7 @@ SMOKE_PROOF = "bridge-smoke-proof.txt"
 MAX_FILES_BYTES = 48_000
 MAX_FILES = 32
 POLL_SECONDS_DEFAULT = 20
+POLL_BACKOFF_MAX_SECONDS = 300
 
 
 class BridgeError(RuntimeError):
@@ -54,6 +61,23 @@ def publish_step(stage, action, *args, **kwargs):
         return action(*args, **kwargs)
     except (BridgeError, OSError, subprocess.SubprocessError) as exc:
         raise PublishError(stage) from exc
+
+
+def poll_retry_delay(poll_seconds: int, consecutive_failures: int) -> int:
+    """Return a capped exponential retry delay for failed GitHub polls.
+
+    Inputs: configured poll interval and a positive consecutive-failure count.
+    Outputs: retry delay in seconds, never below the poll interval or above 300.
+    Errors: ValueError when either argument is not a positive integer.
+    """
+    if (isinstance(poll_seconds, bool) or not isinstance(poll_seconds, int)
+            or poll_seconds < 1):
+        raise ValueError("poll interval must be a positive integer")
+    if (isinstance(consecutive_failures, bool) or not isinstance(consecutive_failures, int)
+            or consecutive_failures < 1):
+        raise ValueError("failure count must be a positive integer")
+    multiplier = 2 ** min(consecutive_failures - 1, 16)
+    return min(poll_seconds * multiplier, max(poll_seconds, POLL_BACKOFF_MAX_SECONDS))
 
 
 def publish_smoke_reply(checkout, response, number, title, queue_repo, pinned_head):
@@ -250,6 +274,30 @@ def verify_private_repo(repo: str, expected_owner: str) -> str:
     return identity
 
 
+def issue_author_has_write_access(repo: str, author: str, owner: str) -> bool:
+    """Allow the owner or a GitHub collaborator with write-level queue access.
+
+    Inputs: private queue repository, issue author login, and configured owner.
+    Outputs: True when the author is the owner or GitHub reports write/maintain/admin.
+    Errors: none; malformed identities and permission lookup failures fail closed.
+    """
+    if not isinstance(author, str) or not isinstance(owner, str):
+        return False
+    if author.casefold() == owner.casefold():
+        return True
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,39}", author):
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        return False
+    try:
+        permission = run_gh([
+            "api", f"repos/{repo}/collaborators/{author}/permission", "--jq", ".permission"
+        ])
+    except BridgeError:
+        return False
+    return permission in {"write", "maintain", "admin"}
+
+
 def list_issues(repo: str) -> list[dict[str, Any]]:
     # gh issue list uses GraphQL; use REST so polling avoids that endpoint.
     pages = gh_json([
@@ -398,8 +446,9 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
             title_without_prefix = issue_title[len(prefix):]
             break
     clean_title = re.sub(r"[^A-Za-z0-9 ._:-]", "", title_without_prefix).strip()[:64] or f"issue {issue_number}"
-    author = ("-c", "user.name=Phone Bridge Smoke Test",
-              "-c", "user.email=phone-bridge-smoke@example.invalid") if target == SMOKE_TARGET else ()
+    author_name = "Phone Bridge Smoke Test" if target == SMOKE_TARGET else "Phone Bridge"
+    author_email = "phone-bridge-smoke@example.invalid" if target == SMOKE_TARGET else "phone-bridge@users.noreply.github.com"
+    author = ("-c", "user.name=" + author_name, "-c", "user.email=" + author_email)
     publish_step("Commit patch", git_output, root, *author, "commit", "-m",
                  f"Chatbot proposal: {clean_title}")
     publish_step("Push review branch", git_output, root, *push_config,
@@ -427,6 +476,124 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
         raise BridgeError("Pull request command returned no GitHub URL.")
     git_output(root, "switch", base)
     return pr_url, repo_slug
+
+
+def resume_interrupted_code_pr(repo_path: Path, response_path: Path, issue_number: int,
+                               issue_title: str, *, queue_repo: str,
+                               route: dict[str, Any]) -> tuple[str, str]:
+    """Resume only a verified, already-committed patch; never reapply it.
+
+    Inputs: the routed checkout, saved response, issue metadata, queue repository,
+    and the persisted route including the pinned base commit.
+    Outputs: the existing or newly created GitHub pull-request URL and target repo.
+    Errors: BridgeError when the branch, patch, origin, base, or saved state cannot
+    be proven to match; PublishError when a GitHub publication step fails.
+    """
+    target = route.get("target")
+    pinned_head = route.get("head")
+    if not isinstance(target, str) or target not in {
+        f"{TARGET_OWNER}/{name}" for name in TARGET_NAMES
+    }:
+        raise BridgeError("Recovery held: the saved target is not an approved routed repository.")
+    if not isinstance(pinned_head, str) or not re.fullmatch(r"[0-9a-f]{40}", pinned_head):
+        raise BridgeError("Recovery held: the saved base commit is missing or invalid.")
+    root = Path(git_output(repo_path, "rev-parse", "--show-toplevel")).resolve()
+    if root != repo_path.resolve() or repo_slug_from_remote(root) != target:
+        raise BridgeError("Recovery held: checkout origin does not match the saved target.")
+    branch = f"deepseek/{issue_number}"
+    if git_output(root, "branch", "--show-current") != branch:
+        raise BridgeError("Recovery held: checkout is not on the issue's dedicated branch.")
+    if git_output(root, "status", "--porcelain"):
+        raise BridgeError("Recovery held: the interrupted branch has uncommitted changes.")
+    head = git_output(root, "rev-parse", "HEAD")
+    if head == pinned_head:
+        raise BridgeError("Recovery held: no commit exists to resume.")
+    parents = git_output(root, "rev-list", "--parents", "-n", "1", head).split()
+    if len(parents) != 2 or parents[1] != pinned_head:
+        raise BridgeError("Recovery held: branch is not exactly one commit on the saved base.")
+    changed = git_output(root, "diff", "--name-only", pinned_head, head).splitlines()
+    allowed_paths = route.get("paths")
+    if not isinstance(allowed_paths, list) or not changed or not set(changed).issubset(set(allowed_paths)):
+        raise BridgeError("Recovery held: the commit changes paths outside the saved request.")
+
+    try:
+        from patch_apply import APPLY_OPTIONS, load_patch
+
+        patch, _ = load_patch(response_path)
+    except (ImportError, OSError, UnicodeError, ValueError) as exc:
+        raise BridgeError("Recovery held: the saved patch cannot be verified.") from exc
+    with tempfile.TemporaryDirectory(prefix="phone-bridge-recovery-") as directory:
+        expected_repo = Path(directory) / "expected"
+        publish_step("Prepare recovery proof", git_output, Path(directory),
+                     "clone", "--local", "--no-hardlinks", "--no-checkout",
+                     "--", str(root), str(expected_repo))
+        publish_step("Load pinned recovery base", git_output, expected_repo,
+                     "switch", "--detach", pinned_head)
+        checked = subprocess.run(
+            ["git", "-C", str(expected_repo), "apply", "--check", *APPLY_OPTIONS, "-"],
+            input=patch, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        )
+        if checked.returncode:
+            raise BridgeError("Recovery held: saved patch no longer applies to its pinned base.")
+        applied = subprocess.run(
+            ["git", "-C", str(expected_repo), "apply", *APPLY_OPTIONS, "-"],
+            input=patch, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        )
+        if applied.returncode:
+            raise BridgeError("Recovery held: saved patch could not be applied in the proof copy.")
+        publish_step("Stage recovery proof", git_output, expected_repo, "add", "--all")
+        expected_tree = publish_step("Verify expected patch tree", git_output,
+                                     expected_repo, "write-tree")
+    actual_tree = git_output(root, "rev-parse", head + "^{tree}")
+    if actual_tree != expected_tree:
+        raise BridgeError("Recovery held: saved commit does not exactly match the saved patch.")
+
+    base = run_gh(["api", f"repos/{target}", "--jq", ".default_branch"])
+    remote_base = publish_step("Verify remote base", git_output, root, "ls-remote", "origin",
+                               f"refs/heads/{base}").split()
+    if not remote_base or remote_base[0] != pinned_head:
+        raise BridgeError("Recovery held: target main changed since this job was prepared.")
+    remote_branch = publish_step("Inspect recovery branch", git_output, root, "ls-remote",
+                                 "--heads", "origin", branch).split()
+    if remote_branch and remote_branch[0] != head:
+        raise BridgeError("Recovery held: a different commit already owns the remote branch.")
+    existing = run_gh(
+        ["pr", "view", branch, "--repo", target, "--json", "url", "--jq", ".url"],
+        check=False,
+    )
+    if existing.startswith("https://github.com/"):
+        return existing, target
+    if not remote_branch:
+        publish_step("Publish recovered branch", git_output, root, "push", "--set-upstream",
+                     "origin", branch)
+
+    title_without_prefix = issue_title
+    for prefix in CODE_TITLE_PREFIXES:
+        if issue_title.startswith(prefix):
+            title_without_prefix = issue_title[len(prefix):]
+            break
+    clean_title = re.sub(r"[^A-Za-z0-9 ._:-]", "", title_without_prefix).strip()[:64] or f"issue {issue_number}"
+    queue_link = f"https://github.com/{queue_repo}/issues/{issue_number}"
+    pr_body = (
+        f"Recovered validated code patch from phone bridge issue {queue_link}.\n\n"
+        "The saved commit was verified against the original patch and pinned base. "
+        "No chatbot-provided commands were executed and no tests were run. "
+        "Review the diff and rely on repository checks before merging."
+    )
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as file:
+        file.write(pr_body)
+        body_file = Path(file.name)
+    try:
+        pr_url = publish_step("Open recovered pull request", run_gh, [
+            "pr", "create", "--repo", target, "--draft", "--base", base,
+            "--head", branch, "--title", f"[Draft] {clean_title}"[:120],
+            "--body-file", str(body_file),
+        ])
+    finally:
+        body_file.unlink(missing_ok=True)
+    if not pr_url.startswith("https://github.com/"):
+        raise PublishError("Open recovered pull request")
+    return pr_url, target
 
 
 def comment_code_and_close(repo: str, issue_number: int, pr_url: str, state: dict[str, Any],
@@ -463,18 +630,36 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     author = (issue.get("author") or {}).get("login") or ""
     code_mode = title.startswith(CODE_TITLE_PREFIXES)
     text_mode = title.startswith(TEXT_TITLE_PREFIXES)
-    if not isinstance(number, int) or author.casefold() != owner.casefold():
+    generic_job = title.startswith((GENERIC_TEXT_TITLE_PREFIX.rstrip(),
+                                    GENERIC_CODE_TITLE_PREFIX.rstrip()))
+    generic_code = title.startswith(GENERIC_CODE_TITLE_PREFIX.rstrip())
+    if not isinstance(number, int):
         return
     if not (text_mode or code_mode):
         return
-    routed = title.startswith("[DeepSeek-Code]")
+    if not issue_author_has_write_access(repo, author, owner):
+        print(f"Issue #{number}: refused; author lacks write access to the bridge queue.")
+        return
+    routed = title.startswith("[DeepSeek-Code]") or generic_code
     if code_mode and not routed and code_repo is None:
         print(f"Issue #{number}: code mode needs --code-repo; no prompt was dispatched.")
         return
-    prompt = parse_prompt(issue.get("body") or "")
-    if prompt is None:
-        print(f"Issue #{number}: ignored; missing {PROTOCOL} / PROMPT header.")
-        return
+    generic_data = None
+    if generic_job:
+        try:
+            generic_data = parse_generic_job(title, issue.get("body") or "")
+        except ProtocolError as exc:
+            if generic_code:
+                report_code_state(repo, number, "invalid-job", f"Rejected job: {exc}")
+            else:
+                print(f"Issue #{number}: rejected generic job: {exc}")
+            return
+        prompt = generic_data["prompt"]
+    else:
+        prompt = parse_prompt(issue.get("body") or "")
+        if prompt is None:
+            print(f"Issue #{number}: ignored; missing {PROTOCOL} / PROMPT header.")
+            return
 
     key = str(number)
     current = state["jobs"].get(key, {})
@@ -484,7 +669,12 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     route = {}
     if routed:
         try:
-            target, paths, ready = code_headers(issue.get("body") or "")
+            if generic_data is not None:
+                target, paths, ready = (
+                    generic_data["target"], generic_data["files"], generic_data["ready"]
+                )
+            else:
+                target, paths, ready = code_headers(issue.get("body") or "")
             if target is None:
                 report_code_state(repo, number, "invalid-target", "No valid TARGET line")
                 return
@@ -516,7 +706,8 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
             + "\n\nReturn exactly one fenced diff block marked diff, containing a standard Git unified diff. "
             "Do not include prose, shell commands, or anything outside the diff block."
         )
-    provider = "Claude" if title.startswith(("[Claude]", "[Claude-Code]")) else "DeepSeek"
+    provider = (generic_data["provider"] if generic_data is not None else
+                "Claude" if title.startswith(("[Claude]", "[Claude-Code]")) else "DeepSeek")
     prompt = f"PHONE-CHAT-PROVIDER: {provider}\n\n" + prompt
     expected = prompt.rstrip() + "\n"
     input_path = input_dir / input_name
@@ -555,7 +746,7 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     atomic_json(state_path, state)
     sent_path = output_dir / response_path.name.replace(".response.txt", ".sent")
     if routed and (sent_path.is_file() or response_path.is_file()):
-        report_code_state(repo, number, "sent", "Sent to DeepSeek.")
+        report_code_state(repo, number, "sent", f"Sent to {provider}.")
     if not response_path.is_file():
         return
     if code_mode:
@@ -567,6 +758,26 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
             comment_code_and_close(repo, number, pr_url, state, state_path, input_name)
             return
         if "apply_attempt" in job:
+            if routed and route and route.get("target") != SMOKE_TARGET:
+                try:
+                    pr_url, target_repo = resume_interrupted_code_pr(
+                        code_repo, response_path, number, title,
+                        queue_repo=repo, route=route,
+                    )
+                except (BridgeError, OSError, subprocess.SubprocessError) as exc:
+                    reason = str(exc) if isinstance(exc, BridgeError) else "Recovery check could not finish safely."
+                    job["recovery_attempt"] = {"status": "held", "reason": reason}
+                    atomic_json(state_path, state)
+                    report_code_state(repo, number, "failed", reason)
+                    print(f"Issue #{number}: recovery held; {reason}")
+                    return
+                job.pop("apply_attempt", None)
+                job["publish_result"] = [pr_url, target_repo]
+                job.pop("recovery_attempt", None)
+                atomic_json(state_path, state)
+                report_code_state(repo, number, "applied", f"Recovered commit in {target_repo}.")
+                comment_code_and_close(repo, number, pr_url, state, state_path, input_name)
+                return
             report_code_state(repo, number, "failed", job["apply_attempt"])
             return
         job["apply_attempt"] = "A saved-reply apply attempt was interrupted. Held for review."
@@ -681,19 +892,27 @@ def main() -> int:
         except BlockingIOError as exc:
             raise BridgeError("Another poller is using this state file.") from exc
         state = read_state(args.state)
+        failure_streak = 0
         while True:
+            delay = args.poll
             try:
                 for issue in sorted(list_issues(args.repo), key=lambda x: x.get("number", 0)):
-                    if (issue.get("title") or "").strip() == BUILD_TITLE:
-                        process_apk_issue(issue, args.repo, args.owner, state, args.state, source, approved_head)
-                        continue
-                    process_issue(issue, args.repo, args.owner, args.input, args.output,
-                                  args.code_repo, state, args.state, args.checkouts.expanduser())
-            except BridgeError as exc:
-                print(f"Poll warning: {exc}", file=sys.stderr)
+                    try:
+                        if (issue.get("title") or "").strip() == BUILD_TITLE:
+                            process_apk_issue(issue, args.repo, args.owner, state, args.state, source, approved_head)
+                            continue
+                        process_issue(issue, args.repo, args.owner, args.input, args.output,
+                                      args.code_repo, state, args.state, args.checkouts.expanduser())
+                    except (BridgeError, OSError, subprocess.SubprocessError) as exc:
+                        print(f"Issue #{issue.get('number', '?')} warning: {exc}", file=sys.stderr)
+                failure_streak = 0
+            except (BridgeError, OSError, subprocess.SubprocessError) as exc:
+                failure_streak += 1
+                delay = poll_retry_delay(args.poll, failure_streak)
+                print(f"Poll warning: {exc}; retrying in {delay} seconds.", file=sys.stderr)
             if args.once:
                 return 0
-            time.sleep(args.poll)
+            time.sleep(delay)
     except (BridgeError, ApkBuildError, OSError) as exc:
         print(f"Bridge stopped: {exc}", file=sys.stderr)
         return 2

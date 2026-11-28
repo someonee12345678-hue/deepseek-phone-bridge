@@ -139,3 +139,49 @@ After a successful manual Termux setup build, start the poller from the reviewed
 In the private queue, an owner-authored issue titled exactly `[Build-APK]` with body `PHONE-BRIDGE-BUILD-APK/1` builds that revision. The worker posts the result, Downloads filename, source commit and checksum. Build logs stay on the phone. The installer is opened by the Owner after checking the receipt. APK signature verification does not check compatibility with an existing install.
 
 Interrupted jobs are held. Check the receipt, Downloads, and local log before requesting another build. The app watcher is not needed for APK builds; Termux must stay running. To disable the lane, restart the poller without the flag.
+
+## Universal bot job envelope
+
+Any bot that has write access to this private queue can submit a provider-neutral
+job. The sender is not restricted to Claude or DeepSeek. The provider field below
+selects the phone-side chat site; the current app supports Claude and DeepSeek.
+The bridge checks non-owner issue authors against GitHub's repository permission
+endpoint and accepts only write, maintain, or admin access. Permission lookup
+failure is refused.
+
+Text request title: `[Builder-Text] Short description`
+
+```text
+UNIVERSAL-BUILDER-JOB/1
+TASK: text
+PROVIDER: DeepSeek
+
+PROMPT:
+Use fictional data only.
+```
+
+Code request title: `[Builder-Code] Short description`
+
+```text
+UNIVERSAL-BUILDER-JOB/1
+TASK: code
+PROVIDER: Claude
+TARGET: someonee12345678-hue/apccs
+FILES: examples/sample.py, examples/new_sample.py
+READY: no
+
+PROMPT:
+Make only the described change using synthetic data.
+```
+
+The code title and TASK must agree. Code jobs require one approved TARGET and
+one to 32 safe relative FILES paths. READY is optional and accepts only `yes` or
+`no`. Text jobs cannot include TARGET, FILES, or READY. Duplicate or unknown
+routing headers, unsupported providers, unsafe paths, empty prompts, and common
+credential markers are refused. The worker never runs prompt text as a command.
+
+This shared issue contract lets a future GitHub Actions, Linux, or Android worker
+consume the same job without depending on Termux-specific paths or commands.
+Only the existing phone worker is implemented here; other worker adapters must
+be built and tested separately. Ordinary bot-to-repository work can also be
+submitted directly as a pull request without using the phone worker.

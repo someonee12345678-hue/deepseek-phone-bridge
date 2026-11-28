@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import bridge
+import job_protocol
 
 
 TARGET = "someonee12345678-hue/apccs"
@@ -12,6 +13,193 @@ QUEUE = "someonee12345678-hue/example-private-queue"
 
 
 class RoutingTests(unittest.TestCase):
+    def test_universal_text_job_routes_from_any_authorized_bot(self):
+        job = job_protocol.parse_generic_job(
+            "[Builder-Text] Draft a fictional summary",
+            "UNIVERSAL-BUILDER-JOB/1\nTASK: text\nPROVIDER: Claude\n\n"
+            "PROMPT:\nSummarize fictional case A.\nUse made-up names only.",
+        )
+        self.assertEqual(job["task"], "text")
+        self.assertEqual(job["provider"], "Claude")
+        self.assertIsNone(job["target"])
+        self.assertEqual(job["prompt"], "Summarize fictional case A.\nUse made-up names only.")
+
+    def test_universal_code_job_validates_target_paths_and_review_mode(self):
+        job = job_protocol.parse_generic_job(
+            "[Builder-Code] Add a synthetic example",
+            "UNIVERSAL-BUILDER-JOB/1\nTASK: code\nPROVIDER: DeepSeek\n"
+            "TARGET: someonee12345678-hue/apccs\nFILES: examples/new_sample.py\n"
+            "READY: yes\n\nPROMPT:\nAdd only made-up sample data.",
+        )
+        self.assertEqual(job["task"], "code")
+        self.assertEqual(job["provider"], "DeepSeek")
+        self.assertEqual(job["target"], TARGET)
+        self.assertEqual(job["files"], ["examples/new_sample.py"])
+        self.assertTrue(job["ready"])
+
+    def test_universal_job_rejects_bad_title_provider_target_paths_and_secrets(self):
+        cases = (
+            ("[Other] job", "UNIVERSAL-BUILDER-JOB/1\nTASK: text\nPROVIDER: Claude\nPROMPT:\nx"),
+            ("[Builder-Text] job", "UNIVERSAL-BUILDER-JOB/1\nTASK: text\nPROVIDER: Unknown\nPROMPT:\nx"),
+            ("[Builder-Code] job", "UNIVERSAL-BUILDER-JOB/1\nTASK: code\nPROVIDER: Claude\nTARGET: evil/repo\nFILES: x.py\nPROMPT:\nx"),
+            ("[Builder-Code] job", "UNIVERSAL-BUILDER-JOB/1\nTASK: code\nPROVIDER: Claude\nTARGET: " + TARGET + "\nFILES: ../x.py\nPROMPT:\nx"),
+            ("[Builder-Text] job", "UNIVERSAL-BUILDER-JOB/1\nTASK: text\nPROVIDER: Claude\nPROMPT:\nexample ghp_not-a-real-token"),
+        )
+        for title, body in cases:
+            with self.subTest(title=title, body=body), self.assertRaises(job_protocol.ProtocolError):
+                job_protocol.parse_generic_job(title, body)
+
+    def test_collaborator_queue_access_is_checked_and_fails_closed(self):
+        self.assertTrue(bridge.issue_author_has_write_access(QUEUE, "Owner", "owner"))
+        with patch.object(bridge, "run_gh", return_value="write") as run:
+            self.assertTrue(bridge.issue_author_has_write_access(QUEUE, "helper-bot", "owner"))
+        run.assert_called_once_with([
+            "api", f"repos/{QUEUE}/collaborators/helper-bot/permission", "--jq", ".permission"
+        ])
+        with patch.object(bridge, "run_gh", return_value="read"):
+            self.assertFalse(bridge.issue_author_has_write_access(QUEUE, "viewer", "owner"))
+        with patch.object(bridge, "run_gh", side_effect=bridge.BridgeError("offline")):
+            self.assertFalse(bridge.issue_author_has_write_access(QUEUE, "unknown-bot", "owner"))
+
+    def test_universal_text_issue_writes_provider_selected_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_path = root / "state.json"
+            state = {"schema": 1, "jobs": {}}
+            issue = {
+                "number": 901,
+                "title": "[Builder-Text] Synthetic handoff",
+                "author": {"login": "owner"},
+                "body": "UNIVERSAL-BUILDER-JOB/1\nTASK: text\nPROVIDER: DeepSeek\n\nPROMPT:\n"
+                        "Answer using synthetic data.",
+            }
+            bridge.process_issue(issue, QUEUE, "owner", root / "in", root / "out",
+                                 None, state, state_path)
+            saved = (root / "in" / bridge.make_input_name(901)).read_text(encoding="utf-8")
+            self.assertIn("PHONE-CHAT-PROVIDER: DeepSeek", saved)
+            self.assertIn("Answer using synthetic data.", saved)
+            self.assertEqual(state["jobs"]["901"]["status"], "waiting_for_phone_reply")
+
+    def test_poll_retry_delay_uses_capped_backoff_and_rejects_bad_values(self):
+        self.assertEqual(bridge.poll_retry_delay(20, 1), 20)
+        self.assertEqual(bridge.poll_retry_delay(20, 2), 40)
+        self.assertEqual(bridge.poll_retry_delay(20, 9), 300)
+        self.assertEqual(bridge.poll_retry_delay(600, 2), 600)
+        for values in ((0, 1), (20, 0), (True, 1), (20, False)):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                bridge.poll_retry_delay(*values)
+
+    def test_interrupted_committed_patch_is_verified_then_published(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            origin = root / "origin.git"
+            checkout = root / "checkout"
+            subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(origin)], check=True)
+            subprocess.run(["git", "init", "-q", "-b", "main", str(checkout)], check=True)
+            bridge.git_output(checkout, "remote", "add", "origin", str(origin))
+            (checkout / "base.txt").write_text("base\n", encoding="utf-8")
+            bridge.git_output(checkout, "add", "base.txt")
+            bridge.git_output(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                              "commit", "-qm", "Base")
+            pinned = bridge.git_output(checkout, "rev-parse", "HEAD")
+            bridge.git_output(checkout, "push", "-q", "origin", "main")
+            bridge.git_output(checkout, "switch", "-q", "-c", "deepseek/99")
+            response = root / "reply.response.txt"
+            response.write_text(
+                "diff --git a/new.txt b/new.txt\nnew file mode 100644\n"
+                "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+synthetic proof\n",
+                encoding="utf-8",
+            )
+            (checkout / "new.txt").write_text("synthetic proof\n", encoding="utf-8")
+            bridge.git_output(checkout, "add", "new.txt")
+            bridge.git_output(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                              "commit", "-qm", "Recovered patch")
+            issue_body = f"{bridge.PROTOCOL}\nTARGET: {TARGET}\nFILES: new.txt\nPROMPT:\nEdit"
+            route = {"target": TARGET, "head": pinned, "paths": ["new.txt"],
+                     "request": "Edit", "checkout": str(checkout.resolve()), "ready": False,
+                     "context": "{}"}
+            prompt = "Edit\n\nTarget repository: " + TARGET + "\nFILES from the pinned checkout (JSON):\n{}"
+            prompt += "\n\nReturn exactly one fenced diff block marked diff, containing a standard Git unified diff. "
+            prompt += "Do not include prose, shell commands, or anything outside the diff block."
+            prompt = "PHONE-CHAT-PROVIDER: DeepSeek\n\n" + prompt
+            expected = prompt.rstrip() + "\n"
+            output_dir = root / "out"
+            output_dir.mkdir()
+            response = output_dir / bridge.output_name(bridge.make_input_name(99), expected)
+            response.write_text(
+                "diff --git a/new.txt b/new.txt\nnew file mode 100644\n"
+                "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+synthetic proof\n",
+                encoding="utf-8",
+            )
+            input_dir = root / "in"
+            input_dir.mkdir()
+            state_path = root / "state.json"
+            state = {"schema": 1, "jobs": {"99": {"status": "failed", "route": route,
+                                                        "output": response.name,
+                                                        "apply_attempt": "Saved reply held for recovery."}}}
+            issue = {"number": 99, "title": "[DeepSeek-Code] recovery", "author": {"login": "owner"},
+                     "body": issue_body}
+            gh_calls = []
+
+            def run_gh(args, check=True):
+                gh_calls.append(args)
+                if args[0] == "api":
+                    return "main"
+                if args[:2] == ["pr", "view"]:
+                    return ""
+                if args[:2] == ["pr", "create"]:
+                    return "https://github.com/someonee12345678-hue/apccs/pull/99"
+                raise AssertionError(args)
+
+            with patch.object(bridge, "repo_slug_from_remote", return_value=TARGET), \
+                 patch.object(bridge, "run_gh", side_effect=run_gh), \
+                 patch.object(bridge, "report_code_state"), \
+                 patch.object(bridge, "comment_code_and_close") as close_issue:
+                bridge.process_issue(issue, QUEUE, "owner", input_dir, output_dir,
+                                     checkout, state, state_path)
+            self.assertEqual(state["jobs"]["99"]["publish_result"],
+                             ["https://github.com/someonee12345678-hue/apccs/pull/99", TARGET])
+            close_issue.assert_called_once()
+            self.assertEqual(bridge.git_output(checkout, "rev-parse", "refs/remotes/origin/deepseek/99"),
+                             bridge.git_output(checkout, "rev-parse", "HEAD"))
+            self.assertEqual(gh_calls[-1][:2], ["pr", "create"])
+
+    def test_interrupted_commit_with_extra_file_is_held_without_publish(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            origin = root / "origin.git"
+            checkout = root / "checkout"
+            subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(origin)], check=True)
+            subprocess.run(["git", "init", "-q", "-b", "main", str(checkout)], check=True)
+            bridge.git_output(checkout, "remote", "add", "origin", str(origin))
+            (checkout / "base.txt").write_text("base\n", encoding="utf-8")
+            bridge.git_output(checkout, "add", "base.txt")
+            bridge.git_output(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                              "commit", "-qm", "Base")
+            pinned = bridge.git_output(checkout, "rev-parse", "HEAD")
+            bridge.git_output(checkout, "push", "-q", "origin", "main")
+            bridge.git_output(checkout, "switch", "-q", "-c", "deepseek/100")
+            response = root / "reply.response.txt"
+            response.write_text(
+                "diff --git a/new.txt b/new.txt\nnew file mode 100644\n"
+                "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+synthetic proof\n",
+                encoding="utf-8",
+            )
+            (checkout / "new.txt").write_text("synthetic proof\n", encoding="utf-8")
+            (checkout / "extra.txt").write_text("unexpected\n", encoding="utf-8")
+            bridge.git_output(checkout, "add", "new.txt", "extra.txt")
+            bridge.git_output(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                              "commit", "-qm", "Mismatched patch")
+            route = {"target": TARGET, "head": pinned, "paths": ["new.txt"]}
+            with patch.object(bridge, "repo_slug_from_remote", return_value=TARGET), \
+                 patch.object(bridge, "run_gh") as run_gh:
+                with self.assertRaisesRegex(bridge.BridgeError, "outside the saved request"):
+                    bridge.resume_interrupted_code_pr(
+                        checkout, response, 100, "[DeepSeek-Code] recovery",
+                        queue_repo=QUEUE, route=route,
+                    )
+            run_gh.assert_not_called()
+
     def test_saved_reply_is_retried_once_and_reports_git_error(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
