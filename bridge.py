@@ -384,7 +384,12 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
     if not changed:
         raise BridgeError("Patch produced no changes.")
     publish_step("Stage patch files", git_output, root, "add", "--all")
-    clean_title = re.sub(r"[^A-Za-z0-9 ._-]", "", issue_title).strip()[:64] or f"issue {issue_number}"
+    title_without_prefix = issue_title
+    for prefix in CODE_TITLE_PREFIXES:
+        if issue_title.startswith(prefix):
+            title_without_prefix = issue_title[len(prefix):]
+            break
+    clean_title = re.sub(r"[^A-Za-z0-9 ._:-]", "", title_without_prefix).strip()[:64] or f"issue {issue_number}"
     author = ("-c", "user.name=Phone Bridge Smoke Test",
               "-c", "user.email=phone-bridge-smoke@example.invalid") if target == SMOKE_TARGET else ()
     publish_step("Commit patch", git_output, root, *author, "commit", "-m",
