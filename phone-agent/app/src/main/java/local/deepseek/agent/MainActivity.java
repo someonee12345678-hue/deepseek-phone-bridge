@@ -325,18 +325,59 @@ public class MainActivity extends Activity {
         });
     }
 
+    private static final String PATCH_COMPLETENESS_SCRIPT =
+        "function completePatch(text) {" +
+        "  const lines = text.replace(/\\r\\n/g, '\\n').split('\\n');" +
+        "  while (lines.length && /^(?:diff|patch|copy|download)?$/i.test(lines[0].trim())) lines.shift();" +
+        "  if (!lines.length || !lines[0].startsWith('diff --git ')) return false;" +
+        "  let oldCount = 0, newCount = 0, hunks = 0;" +
+        "  for (const line of lines) {" +
+        "    if (oldCount || newCount) {" +
+        "      switch (line[0]) {" +
+        "        case ' ': oldCount--; newCount--; break;" +
+        "        case '+': newCount--; break;" +
+        "        case '-': oldCount--; break;" +
+        "        case '\\\\': if (line === '\\\\ No newline at end of file') break; return false;" +
+        "        default: return false;" +
+        "      }" +
+        "      if (oldCount < 0 || newCount < 0) return false;" +
+        "    } else if (line.startsWith('@@')) {" +
+        "      const header = /^@@ -\\d+(?:,(\\d+))? \\+\\d+(?:,(\\d+))? @@(?:.*)$/.exec(line);" +
+        "      if (!header) return false;" +
+        "      oldCount = header[1] === undefined ? 1 : Number(header[1]);" +
+        "      newCount = header[2] === undefined ? 1 : Number(header[2]);" +
+        "      hunks++;" +
+        "    }" +
+        "  }" +
+        "  return hunks > 0 && oldCount === 0 && newCount === 0;" +
+        "}";
+
+    private boolean isCodeJob(Job job) {
+        return job.prompt.endsWith("Do not include prose, shell commands, or anything outside the diff block.");
+    }
+
     private void checkReply() {
         responseTicks++;
-        if (responseTicks > 600) { holdUncertain("Timed out waiting for a finished reply."); return; }
-        web.evaluateJavascript(readStateScript(), value -> {
+        Job job = active;
+        if (job == null) return;
+        boolean code = isCodeJob(job);
+        if (responseTicks > 600) {
+            holdUncertain(code ? "Incomplete reply: timed out waiting for a complete diff."
+                               : "Timed out waiting for a finished reply.");
+            return;
+        }
+        web.evaluateJavascript(readStateScript(code), value -> {
+            if (active != job || !busy) return;
             try {
                 String json = parseString(value);
                 JSONObject state = new JSONObject(json);
                 String answer = state.optString("answer", "").trim();
                 boolean generating = state.optBoolean("generating", true);
-                if (answer.length() > 0 && !answer.equals(baseline)) {
+                if (answer.length() > 0 && !state.optString("rendered", "").trim().equals(baseline.trim())) {
                     if (answer.equals(lastCandidate)) stableTicks++; else { lastCandidate = answer; stableTicks = 0; }
-                    if (!generating && stableTicks >= 5) finishJob(answer);
+                    if (!generating && stableTicks >= 5 && (!code || state.optBoolean("completePatch", false))) {
+                        finishJob(answer);
+                    }
                 }
             } catch (Exception ignored) {}
         });
@@ -348,11 +389,18 @@ public class MainActivity extends Activity {
             "return JSON.stringify(a.length?a[a.length-1]:'');})()";
     }
 
-    private String readStateScript() {
+    private String readStateScript(boolean code) {
         return "(() => {const ss=['[data-message-role=assistant]','[data-message-author-role=assistant]','[data-role=assistant]','[data-testid=chat-message]','.font-claude-response','.ds-markdown','[class*=markdown]'];" +
-            "let a=[];for(const s of ss){a=[...document.querySelectorAll(s)].filter(e=>e.getClientRects().length).map(e=>e.innerText||'').filter(t=>t.trim());if(a.length)break;}" +
+            "let a=[];for(const s of ss){a=[...document.querySelectorAll(s)].filter(e=>e.getClientRects().length).filter(e=>(e.innerText||'').trim());if(a.length)break;}" +
+            "const message=a.length?a[a.length-1]:null;const rendered=message?(message.innerText||''):'';let answer=rendered,complete=false;" +
+            (code ? PATCH_COMPLETENESS_SCRIPT +
+                "const blocks=message?[...message.querySelectorAll('pre')]:[];" +
+                "const last=blocks[blocks.length-1];const raw=last?(last.querySelector('code')||last).textContent:'';" +
+                "if(raw&&completePatch(raw)){answer=raw;complete=true;}" +
+                "else {complete=completePatch(answer);}"
+                : "") +
             "const stop=[...document.querySelectorAll('button')].some(b=>b.getClientRects().length&&/stop|停止/i.test((b.getAttribute('aria-label')||'')+' '+(b.title||'')+' '+(b.innerText||'')));" +
-            "return JSON.stringify({answer:a.length?a[a.length-1]:'',generating:stop});})()";
+            "return JSON.stringify({answer,rendered,completePatch:complete,generating:stop});})()";
     }
 
     private void finishJob(String answer) {
