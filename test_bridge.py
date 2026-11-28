@@ -142,7 +142,9 @@ class RoutingTests(unittest.TestCase):
                         else git(path, *args, **kw)
                     )
                     url, target = bridge.create_code_pr(
-                        root, root / "reply", 99, "fixture", queue_repo=QUEUE,
+                        root, root / "reply", 99,
+                        ("[DeepSeek-Code]" if ready else "[Claude-Code]") + " Batch PB-1: bridge route",
+                        queue_repo=QUEUE,
                         target=TARGET, pinned_head="fixture", ready=ready,
                     )
                     self.assertEqual(target, TARGET)
@@ -150,6 +152,8 @@ class RoutingTests(unittest.TestCase):
                     self.assertEqual(runner.call_args.args[0][3], str(root))
                     self.assertEqual(calls[-1][2:4], ["--repo", TARGET])
                     self.assertEqual("--draft" in calls[-1], not ready)
+                    pr_title = calls[-1][calls[-1].index("--title") + 1]
+                    self.assertEqual(pr_title, ("" if ready else "[Draft] ") + "Batch PB-1: bridge route")
                     self.assertIn("deepseek/99", calls[-1])
 
 
