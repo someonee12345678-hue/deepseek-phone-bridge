@@ -24,6 +24,10 @@ PROTOCOL = "DEEPSEEK-PHONE-BRIDGE/1"
 TEXT_TITLE_PREFIXES = ("[DeepSeek]", "[Claude]")
 CODE_TITLE_PREFIXES = ("[DeepSeek-Code]", "[Claude-Code]")
 MAX_COMMENT_BYTES = 60_000
+TARGET_OWNER = "someonee12345678-hue"
+TARGET_NAMES = {"apccs", "uclrcde", "omniguide", "corolla-obd"}
+MAX_FILES_BYTES = 48_000
+MAX_FILES = 32
 POLL_SECONDS_DEFAULT = 20
 
 
@@ -94,6 +98,85 @@ def parse_prompt(body: str) -> str | None:
         return None
     prompt = "\n".join(lines[marker + 1:]).strip()
     return prompt or None
+
+
+def code_headers(body: str) -> tuple[str | None, list[str], bool]:
+    """Read routing metadata only above PROMPT:, never from prompt text."""
+    lines = body.splitlines()
+    if "PROMPT:" not in lines:
+        return None, [], False
+    headers = lines[:lines.index("PROMPT:")]
+    targets = [line[len("TARGET:"):].strip() for line in headers if line.startswith("TARGET:")]
+    allowed = {f"{TARGET_OWNER}/{name}" for name in TARGET_NAMES}
+    if len(targets) != 1 or targets[0] not in allowed:
+        return None, [], False
+    file_rows = [line[len("FILES:"):].strip() for line in headers if line.startswith("FILES:")]
+    if len(file_rows) != 1 or not file_rows[0]:
+        raise BridgeError("Provide one FILES line with comma-separated repository paths.")
+    paths = [path.strip() for path in file_rows[0].split(",")]
+    if len(paths) > MAX_FILES or len(paths) != len(set(paths)):
+        raise BridgeError("FILES must contain at most 32 distinct paths.")
+    for path in paths:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", path):
+            raise BridgeError("FILES contains an invalid repository path.")
+        if any(part.casefold() in {".", "..", ".git"} for part in path.split("/")):
+            raise BridgeError("FILES contains an unsafe repository path.")
+    ready = [line.strip() for line in headers if line.startswith("READY:")] == ["READY: yes"]
+    return targets[0], paths, ready
+
+
+def prepare_target(checkouts: Path, target: str) -> tuple[Path, str]:
+    name = target.split("/", 1)[1]
+    checkouts.mkdir(parents=True, exist_ok=True)
+    checkout = checkouts / name
+    if checkout.is_symlink():
+        raise BridgeError("Target checkout must not be a symbolic link.")
+    if not checkout.exists():
+        git_output(checkouts, "clone", "--", f"https://github.com/{target}.git", name)
+    if not (checkout / ".git").is_dir() or repo_slug_from_remote(checkout) != target:
+        raise BridgeError("Checkout origin does not match TARGET.")
+    if git_output(checkout, "status", "--porcelain"):
+        raise BridgeError("Target checkout has local changes.")
+    base = run_gh(["api", f"repos/{target}", "--jq", ".default_branch"])
+    if git_output(checkout, "branch", "--show-current") != base:
+        raise BridgeError("Target checkout must be on its default branch.")
+    git_output(checkout, "pull", "--ff-only", "origin", base)
+    head = git_output(checkout, "rev-parse", "HEAD")
+    if head != git_output(checkout, "rev-parse", f"refs/remotes/origin/{base}"):
+        raise BridgeError("Target checkout differs from the remote default branch.")
+    return checkout, head
+
+
+def file_context(checkout: Path, head: str, paths: list[str]) -> str:
+    entries = []
+    for path in paths:
+        record = git_output(checkout, "ls-tree", "-z", head, "--", path)
+        if not record:
+            if os.path.lexists(checkout / path):
+                raise BridgeError("FILES includes a local path outside the pinned Git tree.")
+            entries.append({"path": path, "status": "NEW"})
+            continue
+        metadata, _, found = record.rstrip("\x00").partition("\t")
+        mode, kind, object_id = metadata.split()
+        if found != path or kind != "blob" or mode not in {"100644", "100755"}:
+            raise BridgeError("FILES accepts regular tracked files only.")
+        if int(git_output(checkout, "cat-file", "-s", object_id)) > MAX_FILES_BYTES:
+            raise BridgeError("FILES exceeds the 48,000-byte context cap.")
+        raw = subprocess.check_output(["git", "-C", str(checkout), "cat-file", "blob", object_id])
+        if b"\x00" in raw:
+            raise BridgeError("FILES accepts UTF-8 text only.")
+        entries.append({"path": path, "content": raw.decode("utf-8")})
+    context = json.dumps(entries, ensure_ascii=False)
+    if len(context.encode("utf-8")) > MAX_FILES_BYTES:
+        raise BridgeError("FILES exceeds the 48,000-byte context cap.")
+    return context
+
+
+def report_code_state(repo: str, number: int, stage: str, message: str) -> None:
+    digest = hashlib.sha256(message.encode("utf-8")).hexdigest()[:12]
+    marker = f"<!-- phone-bridge:{number}:{stage}:{digest} -->"
+    if not existing_result_marker(repo, number, marker):
+        run_gh(["issue", "comment", str(number), "--repo", repo, "--body", f"{message}\n\n{marker}"])
 
 
 def make_input_name(issue_number: int) -> str:
@@ -211,11 +294,14 @@ def repo_slug_from_remote(repo_path: Path) -> str:
 
 
 def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
-                   issue_title: str) -> tuple[str, str]:
+                   issue_title: str, *, queue_repo: str = "", target: str = "",
+                   pinned_head: str = "", ready: bool = False) -> tuple[str, str]:
     root = Path(git_output(repo_path, "rev-parse", "--show-toplevel")).resolve()
     repo_slug = repo_slug_from_remote(root)
+    if target and (root != repo_path.resolve() or repo_slug != target):
+        raise BridgeError("Patch checkout does not match TARGET.")
     base = run_gh(["api", f"repos/{repo_slug}", "--jq", ".default_branch"])
-    branch = f"codex/issue-{issue_number}"
+    branch = f"deepseek/{issue_number}" if target else f"codex/issue-{issue_number}"
     existing = run_gh(
         ["pr", "view", branch, "--repo", repo_slug, "--json", "url", "--jq", ".url"],
         check=False,
@@ -228,6 +314,8 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
         raise BridgeError(f"Code checkout must be clean and on its default branch ({base}); found {current}.")
     if git_output(root, "status", "--porcelain"):
         raise BridgeError("Code checkout has local changes; commit or stash them before patch mode.")
+    if pinned_head and git_output(root, "rev-parse", "HEAD") != pinned_head:
+        raise BridgeError("Target checkout changed since the prompt was prepared.")
     remote_branch = git_output(root, "ls-remote", "--heads", "origin", branch)
     if remote_branch:
         raise BridgeError(f"Remote branch {branch} already exists but has no visible pull request.")
@@ -252,9 +340,10 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
     git_output(root, "commit", "-m", f"Chatbot proposal: {clean_title}")
     git_output(root, "push", "--set-upstream", "origin", branch)
 
-    pr_title = f"[Draft] {clean_title}"[:120]
+    pr_title = (clean_title if ready else f"[Draft] {clean_title}")[:120]
+    queue_link = f"https://github.com/{queue_repo}/issues/{issue_number}" if queue_repo else f"#{issue_number}"
     pr_body = (
-        f"Proposed code patch from phone bridge issue #{issue_number}.\n\n"
+        f"Proposed code patch from phone bridge issue {queue_link}.\n\n"
         "The patch was applied on an isolated branch after validation. "
         "No chatbot-provided commands were executed and no tests were run. "
         "Review the diff before merging."
@@ -264,7 +353,7 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
         body_file = Path(f.name)
     try:
         pr_url = run_gh([
-            "pr", "create", "--repo", repo_slug, "--draft", "--base", base,
+            "pr", "create", "--repo", repo_slug, *([] if ready else ["--draft"]), "--base", base,
             "--head", branch, "--title", pr_title, "--body-file", str(body_file),
         ])
     finally:
@@ -281,7 +370,7 @@ def comment_code_and_close(repo: str, issue_number: int, pr_url: str, state: dic
     marker = f"<!-- deepseek-phone-bridge-code-result:{issue_number}:{digest} -->"
     if not existing_result_marker(repo, issue_number, marker):
         body = (
-            f"Validated code patch applied on a separate branch. Draft PR for review: {pr_url}\n\n"
+            f"Validated code patch applied on a separate branch. PR for review: {pr_url}\n\n"
             "No chatbot-provided commands were executed. Tests were not run.\n\n" + marker
         )
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
@@ -298,12 +387,12 @@ def comment_code_and_close(repo: str, issue_number: int, pr_url: str, state: dic
         "input": input_name,
     }
     atomic_json(state_path, state)
-    print(f"Issue #{issue_number}: draft code PR created and issue marked complete: {pr_url}")
+    print(f"Issue #{issue_number}: code PR created and issue marked complete: {pr_url}")
 
 
 def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
                   output_dir: Path, code_repo: Path | None,
-                  state: dict[str, Any], state_path: Path) -> None:
+                  state: dict[str, Any], state_path: Path, checkouts: Path | None = None) -> None:
     number = issue.get("number")
     title = issue.get("title") or ""
     author = (issue.get("author") or {}).get("login") or ""
@@ -313,7 +402,8 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
         return
     if not (text_mode or code_mode):
         return
-    if code_mode and code_repo is None:
+    routed = title.startswith("[DeepSeek-Code]")
+    if code_mode and not routed and code_repo is None:
         print(f"Issue #{number}: code mode needs --code-repo; no prompt was dispatched.")
         return
     prompt = parse_prompt(issue.get("body") or "")
@@ -326,6 +416,35 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     if current.get("status") == "complete":
         return
     input_name = make_input_name(number)
+    route = {}
+    if routed:
+        try:
+            target, paths, ready = code_headers(issue.get("body") or "")
+            if target is None:
+                report_code_state(repo, number, "invalid-target", "No valid TARGET line")
+                return
+            if current.get("route"):
+                route = current["route"]
+                if (target, paths, ready, prompt) != (
+                    route["target"], route["paths"], route["ready"], route["request"]
+                ):
+                    raise BridgeError("Issue body changed after pickup; submit a new issue.")
+                code_repo = Path(route["checkout"])
+            else:
+                code_repo, head = prepare_target(
+                    checkouts or Path.home() / ".phone-bridge-checkouts", target
+                )
+                route = {"target": target, "paths": paths, "ready": ready, "request": prompt,
+                         "checkout": str(code_repo.resolve()), "head": head,
+                         "context": file_context(code_repo, head, paths)}
+                state["jobs"][key] = {"route": route}
+                atomic_json(state_path, state)
+            report_code_state(repo, number, "picked-up", f"Picked up for {target}.")
+            prompt += "\n\nTarget repository: " + target + "\nFILES from the pinned checkout (JSON):\n" + route["context"]
+        except (BridgeError, OSError, ValueError, subprocess.CalledProcessError) as exc:
+            detail = str(exc) if isinstance(exc, BridgeError) and str(exc).startswith(("FILES ", "Provide one ", "Issue body ", "Target checkout ", "Checkout origin ")) else "Check the target checkout and GitHub connection."
+            report_code_state(repo, number, "failed", f"Failed to prepare job: {detail}")
+            return
     if code_mode:
         prompt = (
             prompt.rstrip()
@@ -362,16 +481,29 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
         "input": input_name,
         "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
         "output": response_path.name,
+        **({"route": route} if routed else {}),
     }
     atomic_json(state_path, state)
+    sent_path = output_dir / response_path.name.replace(".response.txt", ".sent")
+    if routed and (sent_path.is_file() or response_path.is_file()):
+        report_code_state(repo, number, "sent", "Sent to DeepSeek.")
     if not response_path.is_file():
         return
     if code_mode:
         try:
             assert code_repo is not None
-            pr_url, target_repo = create_code_pr(code_repo, response_path, number, title)
+            pr_url, target_repo = create_code_pr(
+                code_repo, response_path, number, title, queue_repo=repo,
+                target=route.get("target", ""), pinned_head=route.get("head", ""),
+                ready=route.get("ready", False),
+            )
+            if routed:
+                report_code_state(repo, number, "applied", f"Diff applied in {target_repo}.")
         except (BridgeError, OSError) as exc:
-            print(f"Issue #{number}: code patch held for review: {exc}")
+            if routed:
+                report_code_state(repo, number, "failed", "Failed to validate or publish the patch in the target checkout. Patch held for local review.")
+            else:
+                print(f"Issue #{number}: code patch held for review: {exc}")
             return
         comment_code_and_close(repo, number, pr_url, state, state_path, input_name)
     else:
@@ -388,6 +520,8 @@ def main() -> int:
     parser.add_argument("--state", type=Path, default=Path.home() / ".deepseek_phone_bridge_state.json")
     parser.add_argument("--code-repo", type=Path, default=None,
                         help="local clean GitHub checkout used only for [DeepSeek-Code] or [Claude-Code] issues")
+    parser.add_argument("--checkouts", type=Path, default=Path.home() / ".phone-bridge-checkouts",
+                        help="parent directory for automatically managed DeepSeek target clones")
     parser.add_argument("--poll", type=int, default=POLL_SECONDS_DEFAULT)
     parser.add_argument("--once", action="store_true", help="perform one poll and exit")
     args = parser.parse_args()
@@ -415,7 +549,7 @@ def main() -> int:
             try:
                 for issue in sorted(list_issues(args.repo), key=lambda x: x.get("number", 0)):
                     process_issue(issue, args.repo, args.owner, args.input, args.output,
-                                  args.code_repo, state, args.state)
+                                  args.code_repo, state, args.state, args.checkouts.expanduser())
             except BridgeError as exc:
                 print(f"Poll warning: {exc}", file=sys.stderr)
             if args.once:

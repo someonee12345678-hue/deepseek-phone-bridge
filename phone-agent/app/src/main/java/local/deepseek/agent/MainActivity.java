@@ -295,6 +295,7 @@ public class MainActivity extends Activity {
             "return t.trim()?'STILL_FILLED':'CLEARED';})()";
         web.evaluateJavascript(script, value -> {
             String result = parseString(value);
+            if (active != job || !busy) return;
             if (result.contains("STILL_FILLED")) {
                 if (!enterFallbackUsed) {
                     enterFallbackUsed = true;
@@ -308,6 +309,14 @@ public class MainActivity extends Activity {
                     showStatus(selectedProvider + " still has the prompt in its box; it was not sent. Request held.");
                 }
             } else if (result.contains("CLEARED") || result.contains("NO_COMPOSER")) {
+                if (result.equals("CLEARED")) {
+                    try {
+                        String base = job.name.replaceFirst("(?i)\\.txt$", "");
+                        writeAtomically(outputTree, base + "_" + job.hash.substring(0, 8) + ".sent", "sent\n");
+                    } catch (Exception ignored) {
+                        // The poller can also confirm submission when it receives a reply.
+                    }
+                }
                 showStatus("Request submitted. Waiting for " + selectedProvider + " to finish…");
             } else {
                 mark(job.hash, "uncertain"); busy = false; active = null;
