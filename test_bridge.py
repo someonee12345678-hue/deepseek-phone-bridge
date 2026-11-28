@@ -12,6 +12,42 @@ QUEUE = "someonee12345678-hue/example-private-queue"
 
 
 class RoutingTests(unittest.TestCase):
+    def test_saved_reply_is_retried_once_and_reports_git_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            issue = {"number": 99, "title": "[Claude-Code] fixture",
+                     "author": {"login": "example"}, "body": f"{bridge.PROTOCOL}\nPROMPT:\nEdit"}
+            state = {"schema": 1, "jobs": {}}
+            state_path = root / "state.json"
+            with patch.object(bridge, "report_code_state") as report, \
+                 patch.object(bridge, "create_code_pr", side_effect=bridge.PublishError(
+                     "Validate or apply the saved patch", ("error: corrupt patch at line 7",)
+                 )) as publish:
+                bridge.process_issue(issue, QUEUE, "example", root, root, root, state, state_path)
+                job = state["jobs"]["99"]
+                (root / job["output"]).write_text("saved reply", encoding="utf-8")
+                (root / job["input"]).unlink()
+                for _ in range(2):
+                    state = bridge.read_state(state_path)
+                    bridge.process_issue(issue, QUEUE, "example", root, root, root, state, state_path)
+                publish.assert_called_once()
+                self.assertFalse((root / job["input"]).exists())
+                self.assertIn("error: corrupt patch at line 7", report.call_args.args[-1])
+
+    def test_git_diagnostics_omit_patch_text_and_limit_lines(self):
+        import contextlib
+        import io
+        import patch_apply
+
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            patch_apply.report_git_errors(
+                "warning: recount: unexpected line: private fixture\n"
+                "private fixture\n" + "error: corrupt patch at line 7\n" * 20
+            )
+        self.assertNotIn("private fixture", output.getvalue())
+        self.assertEqual(len(output.getvalue().splitlines()), 14)
+
     def test_smoke_recovery_preserves_dirty_original(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -58,7 +94,7 @@ class RoutingTests(unittest.TestCase):
             response.write_text(
                 "diff --git a/bridge-smoke-proof.txt b/bridge-smoke-proof.txt\n"
                 "new file mode 100644\n--- /dev/null\n+++ b/bridge-smoke-proof.txt\n"
-                "@@ -0,0 +1 @@\n+synthetic proof\n", encoding="utf-8"
+                "@@ -0,0 +1,4 @@\n+synthetic proof   \n", encoding="utf-8"
             )
             runner = subprocess.run(
                 [bridge.sys.executable, str(Path(bridge.__file__).with_name("patch_apply.py")),

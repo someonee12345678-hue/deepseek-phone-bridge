@@ -44,6 +44,10 @@ class BridgeError(RuntimeError):
 class PublishError(BridgeError):
     """A public-safe failure stage, without raw command output."""
 
+    def __init__(self, stage: str, diagnostics: tuple[str, ...] = ()):
+        super().__init__(stage)
+        self.diagnostics = diagnostics
+
 
 def publish_step(stage, action, *args, **kwargs):
     try:
@@ -376,7 +380,11 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
         text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
     )
     if applied.returncode:
-        raise PublishError("Validate or apply the saved patch")
+        diagnostics = tuple(
+            line.removeprefix("Git diagnostic: ") for line in applied.stderr.splitlines()
+            if line.startswith("Git diagnostic: ")
+        )[:15]
+        raise PublishError("Validate or apply the saved patch", diagnostics)
 
     changed = git_output(root, "status", "--porcelain")
     if target == SMOKE_TARGET and changed != f"?? {SMOKE_PROOF}":
@@ -518,7 +526,7 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
         if existing != expected:
             print(f"Issue #{number}: local input name conflict; leaving it untouched.")
             return
-    else:
+    elif not (code_mode and response_path.is_file()):
         input_dir.mkdir(parents=True, exist_ok=True)
         fd, temp_name = tempfile.mkstemp(prefix=input_name + ".", dir=input_dir)
         try:
@@ -538,6 +546,10 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
         "input": input_name,
         "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
         "output": response_path.name,
+        **({"apply_attempt": current["apply_attempt"]}
+           if current.get("output") == response_path.name and "apply_attempt" in current else {}),
+        **({"publish_result": current["publish_result"]}
+           if current.get("output") == response_path.name and "publish_result" in current else {}),
         **({"route": route} if routed else {}),
     }
     atomic_json(state_path, state)
@@ -547,6 +559,18 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     if not response_path.is_file():
         return
     if code_mode:
+        job = state["jobs"][key]
+        if "publish_result" in job:
+            pr_url, target_repo = job["publish_result"]
+            if routed:
+                report_code_state(repo, number, "applied", f"Diff applied in {target_repo}.")
+            comment_code_and_close(repo, number, pr_url, state, state_path, input_name)
+            return
+        if "apply_attempt" in job:
+            report_code_state(repo, number, "failed", job["apply_attempt"])
+            return
+        job["apply_attempt"] = "A saved-reply apply attempt was interrupted. Held for review."
+        atomic_json(state_path, state)
         try:
             assert code_repo is not None
             if route.get("target") == SMOKE_TARGET:
@@ -559,15 +583,19 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
                     target=route.get("target", ""), pinned_head=route.get("head", ""),
                     ready=route.get("ready", False),
                 )
-            if routed:
-                report_code_state(repo, number, "applied", f"Diff applied in {target_repo}.")
         except (BridgeError, OSError) as exc:
-            if routed:
-                stage = str(exc) if isinstance(exc, PublishError) else "Check target checkout or branch state"
-                report_code_state(repo, number, "failed", f"{stage} failed. Saved reply held for recovery.")
-            else:
-                print(f"Issue #{number}: code patch held for review: {exc}")
+            stage = str(exc) if isinstance(exc, PublishError) else "Check target checkout or branch state"
+            message = f"{stage} failed. Saved reply held for recovery."
+            if isinstance(exc, PublishError) and exc.diagnostics:
+                message += "\n\n" + "\n".join(exc.diagnostics)
+            job["apply_attempt"] = message
+            atomic_json(state_path, state)
+            report_code_state(repo, number, "failed", message)
             return
+        job["publish_result"] = [pr_url, target_repo]
+        atomic_json(state_path, state)
+        if routed:
+            report_code_state(repo, number, "applied", f"Diff applied in {target_repo}.")
         comment_code_and_close(repo, number, pr_url, state, state_path, input_name)
     else:
         comment_and_close(repo, number, prompt, input_name, response_path, state, state_path)
