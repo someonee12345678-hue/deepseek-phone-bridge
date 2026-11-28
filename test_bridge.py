@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import bridge
+import job_protocol
 
 
 TARGET = "someonee12345678-hue/apccs"
@@ -12,6 +13,73 @@ QUEUE = "someonee12345678-hue/example-private-queue"
 
 
 class RoutingTests(unittest.TestCase):
+    def test_universal_text_job_routes_from_any_authorized_bot(self):
+        job = job_protocol.parse_generic_job(
+            "[Builder-Text] Draft a fictional summary",
+            "UNIVERSAL-BUILDER-JOB/1\nTASK: text\nPROVIDER: Claude\n\n"
+            "PROMPT:\nSummarize fictional case A.\nUse made-up names only.",
+        )
+        self.assertEqual(job["task"], "text")
+        self.assertEqual(job["provider"], "Claude")
+        self.assertIsNone(job["target"])
+        self.assertEqual(job["prompt"], "Summarize fictional case A.\nUse made-up names only.")
+
+    def test_universal_code_job_validates_target_paths_and_review_mode(self):
+        job = job_protocol.parse_generic_job(
+            "[Builder-Code] Add a synthetic example",
+            "UNIVERSAL-BUILDER-JOB/1\nTASK: code\nPROVIDER: DeepSeek\n"
+            "TARGET: someonee12345678-hue/apccs\nFILES: examples/new_sample.py\n"
+            "READY: yes\n\nPROMPT:\nAdd only made-up sample data.",
+        )
+        self.assertEqual(job["task"], "code")
+        self.assertEqual(job["provider"], "DeepSeek")
+        self.assertEqual(job["target"], TARGET)
+        self.assertEqual(job["files"], ["examples/new_sample.py"])
+        self.assertTrue(job["ready"])
+
+    def test_universal_job_rejects_bad_title_provider_target_paths_and_secrets(self):
+        cases = (
+            ("[Other] job", "UNIVERSAL-BUILDER-JOB/1\nTASK: text\nPROVIDER: Claude\nPROMPT:\nx"),
+            ("[Builder-Text] job", "UNIVERSAL-BUILDER-JOB/1\nTASK: text\nPROVIDER: Unknown\nPROMPT:\nx"),
+            ("[Builder-Code] job", "UNIVERSAL-BUILDER-JOB/1\nTASK: code\nPROVIDER: Claude\nTARGET: evil/repo\nFILES: x.py\nPROMPT:\nx"),
+            ("[Builder-Code] job", "UNIVERSAL-BUILDER-JOB/1\nTASK: code\nPROVIDER: Claude\nTARGET: " + TARGET + "\nFILES: ../x.py\nPROMPT:\nx"),
+            ("[Builder-Text] job", "UNIVERSAL-BUILDER-JOB/1\nTASK: text\nPROVIDER: Claude\nPROMPT:\nexample ghp_not-a-real-token"),
+        )
+        for title, body in cases:
+            with self.subTest(title=title, body=body), self.assertRaises(job_protocol.ProtocolError):
+                job_protocol.parse_generic_job(title, body)
+
+    def test_collaborator_queue_access_is_checked_and_fails_closed(self):
+        self.assertTrue(bridge.issue_author_has_write_access(QUEUE, "Owner", "owner"))
+        with patch.object(bridge, "run_gh", return_value="write") as run:
+            self.assertTrue(bridge.issue_author_has_write_access(QUEUE, "helper-bot", "owner"))
+        run.assert_called_once_with([
+            "api", f"repos/{QUEUE}/collaborators/helper-bot/permission", "--jq", ".permission"
+        ])
+        with patch.object(bridge, "run_gh", return_value="read"):
+            self.assertFalse(bridge.issue_author_has_write_access(QUEUE, "viewer", "owner"))
+        with patch.object(bridge, "run_gh", side_effect=bridge.BridgeError("offline")):
+            self.assertFalse(bridge.issue_author_has_write_access(QUEUE, "unknown-bot", "owner"))
+
+    def test_universal_text_issue_writes_provider_selected_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_path = root / "state.json"
+            state = {"schema": 1, "jobs": {}}
+            issue = {
+                "number": 901,
+                "title": "[Builder-Text] Synthetic handoff",
+                "author": {"login": "owner"},
+                "body": "UNIVERSAL-BUILDER-JOB/1\nTASK: text\nPROVIDER: DeepSeek\n\nPROMPT:\n"
+                        "Answer using synthetic data.",
+            }
+            bridge.process_issue(issue, QUEUE, "owner", root / "in", root / "out",
+                                 None, state, state_path)
+            saved = (root / "in" / bridge.make_input_name(901)).read_text(encoding="utf-8")
+            self.assertIn("PHONE-CHAT-PROVIDER: DeepSeek", saved)
+            self.assertIn("Answer using synthetic data.", saved)
+            self.assertEqual(state["jobs"]["901"]["status"], "waiting_for_phone_reply")
+
     def test_poll_retry_delay_uses_capped_backoff_and_rejects_bad_values(self):
         self.assertEqual(bridge.poll_retry_delay(20, 1), 20)
         self.assertEqual(bridge.poll_retry_delay(20, 2), 40)
