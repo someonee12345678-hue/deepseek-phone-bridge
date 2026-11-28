@@ -30,6 +30,8 @@ CODE_TITLE_PREFIXES = ("[DeepSeek-Code]", "[Claude-Code]")
 MAX_COMMENT_BYTES = 60_000
 TARGET_OWNER = "someonee12345678-hue"
 TARGET_NAMES = {"apccs", "uclrcde", "omniguide", "corolla-obd"}
+SMOKE_TARGET = f"{TARGET_OWNER}/phone-bridge-smoke-test"
+SMOKE_PROOF = "bridge-smoke-proof.txt"
 MAX_FILES_BYTES = 48_000
 MAX_FILES = 32
 POLL_SECONDS_DEFAULT = 20
@@ -111,7 +113,7 @@ def code_headers(body: str) -> tuple[str | None, list[str], bool]:
         return None, [], False
     headers = lines[:lines.index("PROMPT:")]
     targets = [line[len("TARGET:"):].strip() for line in headers if line.startswith("TARGET:")]
-    allowed = {f"{TARGET_OWNER}/{name}" for name in TARGET_NAMES}
+    allowed = {f"{TARGET_OWNER}/{name}" for name in TARGET_NAMES} | {SMOKE_TARGET}
     if len(targets) != 1 or targets[0] not in allowed:
         return None, [], False
     file_rows = [line[len("FILES:"):].strip() for line in headers if line.startswith("FILES:")]
@@ -126,6 +128,11 @@ def code_headers(body: str) -> tuple[str | None, list[str], bool]:
         if any(part.casefold() in {".", "..", ".git"} for part in path.split("/")):
             raise BridgeError("FILES contains an unsafe repository path.")
     ready = [line.strip() for line in headers if line.startswith("READY:")] == ["READY: yes"]
+    if targets[0] == SMOKE_TARGET:
+        if paths != ["README.md", SMOKE_PROOF]:
+            raise BridgeError("FILES for the smoke test must be README.md, bridge-smoke-proof.txt.")
+        if any(line.startswith("READY:") for line in headers):
+            raise BridgeError("FILES smoke test jobs must omit READY and stay draft.")
     return targets[0], paths, ready
 
 
@@ -304,6 +311,8 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
     repo_slug = repo_slug_from_remote(root)
     if target and (root != repo_path.resolve() or repo_slug != target):
         raise BridgeError("Patch checkout does not match TARGET.")
+    if target == SMOKE_TARGET and ready:
+        raise BridgeError("Smoke test pull requests must remain drafts.")
     base = run_gh(["api", f"repos/{repo_slug}", "--jq", ".default_branch"])
     branch = f"deepseek/{issue_number}" if target else f"codex/issue-{issue_number}"
     existing = run_gh(
@@ -337,6 +346,8 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
         raise BridgeError(detail)
 
     changed = git_output(root, "status", "--porcelain")
+    if target == SMOKE_TARGET and changed != f"?? {SMOKE_PROOF}":
+        raise BridgeError("Smoke test patch may only add the synthetic proof file.")
     if not changed:
         raise BridgeError("Patch produced no changes.")
     git_output(root, "add", "--all")

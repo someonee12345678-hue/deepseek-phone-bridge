@@ -130,6 +130,10 @@ change after pickup.
 
 ## Owner-requested APK builds
 
+The private `someonee12345678-hue/phone-bridge-smoke-test` repository is an
+isolated test target. Use exactly `FILES: README.md, bridge-smoke-proof.txt`
+and omit `READY:`. Its draft may only add the synthetic proof file.
+
 After a successful manual Termux setup build, start the poller from the reviewed bridge checkout with `--enable-apk-build`. Use one poller per state file. The local checkout revision is approved when the worker starts. Queue jobs cannot select a revision, command, path, or another repository.
 
 In the private queue, an owner-authored issue titled exactly `[Build-APK]` with body `PHONE-BRIDGE-BUILD-APK/1` builds that revision. The worker posts the result, Downloads filename, source commit and checksum. Build logs stay on the phone. The installer is opened by the Owner after checking the receipt. APK signature verification does not check compatibility with an existing install.

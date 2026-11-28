@@ -152,8 +152,10 @@ def main() -> int:
             stderr=subprocess.PIPE,
             check=False,
         )
-        if branch_check.returncode or not args.branch.startswith("codex/"):
-            raise PatchError("Branch must be a valid Git branch name beginning with 'codex/'.")
+        if branch_check.returncode or not (
+            args.branch.startswith("codex/") or re.fullmatch(r"deepseek/[1-9][0-9]*", args.branch)
+        ):
+            raise PatchError("Branch must start with codex/ or be deepseek/<issue-number>.")
         exists = subprocess.run(
             ["git", "-C", str(root), "show-ref", "--verify", "--quiet", f"refs/heads/{args.branch}"],
             check=False,

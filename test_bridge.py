@@ -12,6 +12,37 @@ QUEUE = "someonee12345678-hue/example-private-queue"
 
 
 class RoutingTests(unittest.TestCase):
+    def test_real_patch_tool_accepts_routed_branch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout = root / "target"
+            subprocess.run(["git", "init", "-q", "-b", "main", str(checkout)], check=True)
+            bridge.git_output(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                              "commit", "--allow-empty", "-qm", "Fixture")
+            response = root / "reply.txt"
+            response.write_text(
+                "diff --git a/bridge-smoke-proof.txt b/bridge-smoke-proof.txt\n"
+                "new file mode 100644\n--- /dev/null\n+++ b/bridge-smoke-proof.txt\n"
+                "@@ -0,0 +1 @@\n+synthetic proof\n", encoding="utf-8"
+            )
+            runner = subprocess.run(
+                [bridge.sys.executable, str(Path(bridge.__file__).with_name("patch_apply.py")),
+                 "--repo", str(checkout), "--response", str(response),
+                 "--apply", "--branch", "deepseek/99"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(runner.returncode, 0, runner.stderr)
+            self.assertEqual(bridge.git_output(checkout, "branch", "--show-current"), "deepseek/99")
+            self.assertEqual((checkout / bridge.SMOKE_PROOF).read_text(), "synthetic proof\n")
+
+    def test_smoke_target_requires_fixed_files_and_draft(self):
+        body = f"TARGET: {bridge.SMOKE_TARGET}\nFILES: README.md, {bridge.SMOKE_PROOF}\n"
+        self.assertEqual(bridge.code_headers(body + "PROMPT:\nTest"),
+                         (bridge.SMOKE_TARGET, ["README.md", bridge.SMOKE_PROOF], False))
+        for invalid in (body + "READY: yes\n", body.replace("README.md", "private.txt")):
+            with self.assertRaises(bridge.BridgeError):
+                bridge.code_headers(invalid + "PROMPT:\nTest")
+
     def test_target_required_and_allowlisted(self):
         for header in ("", "TARGET: example/apccs\n", f"TARGET: {TARGET}\nTARGET: {TARGET}\n"):
             with self.subTest(header=header):
