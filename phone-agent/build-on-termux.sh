@@ -20,6 +20,10 @@ need_tools=0
 for tool in java gradle aapt aapt2 d8 apksigner curl unzip; do
   if ! command -v "$tool" >/dev/null 2>&1; then need_tools=1; fi
 done
+if [ "$need_tools" -eq 1 ] && [ "${PHONE_BRIDGE_BUILD_JOB:-0}" = 1 ]; then
+  echo "Run the Termux setup build once to install dependencies." >&2
+  exit 2
+fi
 if [ "$need_tools" -eq 1 ]; then
   echo "Installing missing Termux build tools."
   pkg update -y
@@ -37,6 +41,10 @@ fi
 # this Termux home does not already have them; use Termux-native build tools
 # below because Google's Linux executables are not ARM Android binaries.
 SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+if [ ! -x "$SDKMANAGER" ] && [ "${PHONE_BRIDGE_BUILD_JOB:-0}" = 1 ]; then
+  echo "Install the Android SDK with the Termux setup build first." >&2
+  exit 2
+fi
 if [ ! -x "$SDKMANAGER" ]; then
   TOOLS_ZIP="$HOME/commandlinetools-linux.zip"
   mkdir -p "$SDK_DIR/cmdline-tools"
@@ -50,9 +58,14 @@ if [ ! -x "$SDKMANAGER" ]; then
   exit 2
 fi
 
+if [ "${PHONE_BRIDGE_BUILD_JOB:-0}" != 1 ]; then
 echo "Android SDK license terms will be shown next. Review and accept them on the phone to continue."
 bash "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses
 bash "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-35" "build-tools;35.0.0"
+elif [ ! -f "$SDK_DIR/platforms/android-35/android.jar" ] || [ ! -d "$SDK_DIR/build-tools/35.0.0" ]; then
+  echo "Complete the Termux Android SDK setup first." >&2
+  exit 2
+fi
 
 BT_DIR="$SDK_DIR/build-tools/35.0.0"
 for tool in aapt2 d8 zipalign apksigner; do
@@ -91,7 +104,9 @@ bash ./gradlew --no-daemon --max-workers=2 :app:assembleDebug
 
 APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
 if [ ! -f "$APK" ]; then echo "Build finished but APK was not found." >&2; exit 3; fi
-if [ -d "$HOME/storage/downloads" ]; then
+if [ "${PHONE_BRIDGE_BUILD_JOB:-0}" = 1 ]; then
+  echo "APK built at: $APK"
+elif [ -d "$HOME/storage/downloads" ]; then
   DEST="$HOME/storage/downloads/ChatbotFolderAgent-debug.apk"
   cp "$APK" "$DEST"
   echo "APK saved to $DEST"

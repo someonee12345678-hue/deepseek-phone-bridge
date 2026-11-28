@@ -1,0 +1,89 @@
+"""Run one fixed Android build from a locally approved bridge revision."""
+
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+
+BUILD_TITLE = "[Build-APK]"
+BUILD_BODY = "PHONE-BRIDGE-BUILD-APK/1"
+BRIDGE_REPO = "someonee12345678-hue/deepseek-phone-bridge"
+APK_PATH = Path("phone-agent/app/build/outputs/apk/debug/app-debug.apk")
+
+
+class ApkBuildError(RuntimeError):
+    pass
+
+
+def run_step(args, cwd, log, *, timeout=120, env=None):
+    try:
+        subprocess.run(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log,
+                       stderr=subprocess.STDOUT, check=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired as exc:
+        raise ApkBuildError(f"{args[0]} timed out.") from exc
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ApkBuildError(f"{args[0]} failed. See the local build log.") from exc
+
+
+def verify_source(source):
+    try:
+        origin = subprocess.check_output(
+            ["git", "remote", "get-url", "origin"], cwd=source, text=True
+        ).strip()
+        head = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=source, text=True
+        ).strip()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ApkBuildError("The worker must run from a Git checkout of the bridge.") from exc
+    allowed_origins = {
+        f"https://github.com/{BRIDGE_REPO}.git",
+        f"https://github.com/{BRIDGE_REPO}",
+        f"git@github.com:{BRIDGE_REPO}.git",
+        f"git@github.com:{BRIDGE_REPO}",
+    }
+    if origin not in allowed_origins or not re.fullmatch("[0-9a-f]{40}", head):
+        raise ApkBuildError("The worker checkout is not the expected bridge repository.")
+    return head
+
+
+def build_apk(source, approved_head, number, state_dir, downloads):
+    if not downloads.is_dir():
+        raise ApkBuildError("Termux cannot see Downloads. Check its storage permission.")
+    if type(number) is not int or number < 1 or not re.fullmatch("[0-9a-f]{40}", approved_head):
+        raise ApkBuildError("Invalid locally approved build revision or issue number.")
+    state_dir.mkdir(parents=True, exist_ok=True)
+    log_path = state_dir / f"apk-build-{number}.log"
+    with tempfile.TemporaryDirectory(prefix="phone-bridge-apk-") as temporary:
+        work = Path(temporary)
+        checkout = work / "checkout"
+        with log_path.open("xb") as log:
+            run_step(["git", "-c", "core.hooksPath=/dev/null", "clone", "--local",
+                      "--no-hardlinks", "--no-checkout", "--", str(source), str(checkout)],
+                     work, log)
+            run_step(["git", "-c", "core.hooksPath=/dev/null", "checkout", "--detach",
+                      approved_head], checkout, log)
+            env = {**os.environ, "PHONE_BRIDGE_BUILD_JOB": "1"}
+            run_step(["bash", "phone-agent/build-on-termux.sh"], checkout, log,
+                     timeout=3600, env=env)
+            apk = checkout / APK_PATH
+            if not apk.is_file() or not apk.stat().st_size:
+                raise ApkBuildError("The build finished without the expected APK.")
+            run_step(["apksigner", "verify", str(apk)], checkout, log)
+        filename = f"ChatbotFolderAgent-{approved_head[:10]}-issue-{number}.apk"
+        destination = downloads / filename
+        with apk.open("rb") as source_apk:
+            digest = hashlib.file_digest(source_apk, "sha256").hexdigest()
+        fd, staging = tempfile.mkstemp(prefix=".phone-bridge-", dir=downloads)
+        try:
+            with os.fdopen(fd, "wb") as output, apk.open("rb") as source_apk:
+                shutil.copyfileobj(source_apk, output)
+            if destination.exists() or destination.is_symlink():
+                raise ApkBuildError("An APK already exists for this job. It was preserved.")
+            os.replace(staging, destination)
+        finally:
+            Path(staging).unlink(missing_ok=True)
+    return f"APK built and signature verified. Downloads/{filename}\nSource: {approved_head}\nSHA-256: {digest}"
