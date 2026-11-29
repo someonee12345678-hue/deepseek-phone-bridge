@@ -43,7 +43,8 @@ import java.util.Set;
 
 public class MainActivity extends Activity {
     private static final int PICK_FOLDER = 1;
-    private static final long SCAN_MS = 4000;
+    private boolean pageReady;
+    private boolean destroyed;
     private static final String PREFS = "agent_state";
     private static final String PROVIDER_DEEPSEEK = "DeepSeek";
     private static final String PROVIDER_CLAUDE = "Claude";
@@ -58,23 +59,13 @@ public class MainActivity extends Activity {
     private Uri outputTree;
     private boolean running = false;
     private boolean busy = false;
-    private Job active;
+    private WatchService.Job active;
     private String baseline = "";
     private String lastCandidate = "";
     private int stableTicks = 0;
     private int responseTicks = 0;
     private boolean enterFallbackUsed = false;
     private boolean resumeAfterPageLoad = false;
-
-    private static final class Job {
-        final Uri uri;
-        final String name;
-        final String hash;
-        final String prompt;
-        Job(Uri uri, String name, String hash, String prompt) {
-            this.uri = uri; this.name = name; this.hash = hash; this.prompt = prompt;
-        }
-    }
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -88,6 +79,7 @@ public class MainActivity extends Activity {
         }
         completed.addAll(prefs.getStringSet("completed", new HashSet<>()));
         resumeAfterPageLoad = prefs.getBoolean("watching", false) && inputTree != null;
+        WatchService.attach(this);
         buildUi();
         web.loadUrl(providerUrl());
         showStatus(resumeAfterPageLoad
@@ -118,9 +110,21 @@ public class MainActivity extends Activity {
         runButton = new Button(this); runButton.setText("Start watching");
         runButton.setOnClickListener(v -> toggleRun());
         status = new TextView(this); status.setPadding(12, 8, 12, 8); status.setTextSize(14);
+        Button reopen = new Button(this);
+        reopen.setText("Allow automatic reopening");
+        reopen.setOnClickListener(v -> startActivity(new Intent(
+                android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:" + getPackageName()))));
+        controls.addView(reopen);
         controls.addView(providerButton); controls.addView(folder); controls.addView(runButton); controls.addView(retry); controls.addView(status);
         ScrollView scroller = new ScrollView(this); scroller.addView(controls);
         root.addView(scroller, new LinearLayout.LayoutParams(-1, -2));
+        installWebView(root);
+        setContentView(root);
+    }
+
+    private void installWebView(LinearLayout root) {
+        pageReady = false;
         web = new WebView(this);
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setDomStorageEnabled(true);
@@ -132,15 +136,34 @@ public class MainActivity extends Activity {
                 return scheme == null || !scheme.equalsIgnoreCase("https");
             }
             @Override public void onPageFinished(WebView view, String url) {
-                showStatus(selectedProvider + " page loaded. Sign in here if needed; keep this app open while it watches.");
+                if (view != web || destroyed) return;
+                pageReady = url.startsWith(providerUrl());
+                showStatus(selectedProvider + " page loaded. Sign in here if needed.");
                 if (resumeAfterPageLoad) {
                     resumeAfterPageLoad = false;
-                    handler.postDelayed(() -> startWatching(true), 700);
+                    if (!running) startWatching(true);
                 }
+            }
+            @Override public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                if (view != web || destroyed) return true;
+                WatchService.recordStop(MainActivity.this, detail.didCrash()
+                        ? "WebView renderer crashed" : "Android reclaimed WebView renderer");
+                holdActive();
+                handler.removeCallbacksAndMessages(null);
+                root.removeView(view);
+                view.destroy();
+                web = null;
+                pageReady = false;
+                handler.postDelayed(() -> {
+                    if (destroyed) return;
+                    installWebView(root);
+                    web.loadUrl(providerUrl());
+                }, 1000);
+                showStatus("Reopening chatbot. Any interrupted request is held for review.");
+                return true;
             }
         });
         root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
-        setContentView(root);
     }
 
     private String providerUrl() {
@@ -160,7 +183,7 @@ public class MainActivity extends Activity {
                 selectedProvider = providers[which];
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("chatbot_provider", selectedProvider).apply();
                 providerButton.setText("Chatbot: " + selectedProvider);
-                web.loadUrl(providerUrl());
+                if (web != null) { pageReady = false; web.loadUrl(providerUrl()); }
                 showStatus("Opening " + selectedProvider + ". Sign in, then tap Start watching.");
                 dialog.dismiss();
             })
@@ -182,6 +205,7 @@ public class MainActivity extends Activity {
         try { getContentResolver().takePersistableUriPermission(tree, flags); } catch (Exception ignored) {}
         SharedPreferences.Editor e = getSharedPreferences(PREFS, MODE_PRIVATE).edit();
         if (request == PICK_FOLDER) {
+            holdActive();
             inputTree = tree;
             outputTree = tree;
             e.putString("shared_tree", tree.toString());
@@ -193,24 +217,32 @@ public class MainActivity extends Activity {
     }
 
     private void toggleRun() {
-        if (running) {
+        if (running || resumeAfterPageLoad) {
             pauseWatching();
             return;
         }
         startWatching(false);
+        if (running && android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 2);
+        }
     }
 
     private void startWatching(boolean restored) {
         if (running) return;
         if (inputTree == null || outputTree == null) {
+            WatchService.recordStop(this, "Watcher start refused: shared folder missing");
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("watching", false).apply();
             showStatus("Choose one shared folder first. Termux and this app must both have access to it.");
             return;
         }
         try {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("watching", true).commit();
             startForegroundService(new Intent(this, WatchService.class));
         } catch (RuntimeException e) {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("watching", false).apply();
+            WatchService.recordStop(this, "Foreground watcher start failed: " + e.getClass().getSimpleName());
             showStatus("Could not start the persistent watcher: " + e.getMessage());
             return;
         }
@@ -221,16 +253,14 @@ public class MainActivity extends Activity {
         showStatus(restored
                 ? "Watcher restored. If a request was interrupted, check the chat before retrying it."
                 : "Watching for .txt prompts. Keep " + selectedProvider + " signed in. Android will show a watcher notification.");
-        handler.removeCallbacks(scanRunnable);
-        handler.post(scanRunnable);
+
     }
 
     private void pauseWatching() {
-        if (active != null && busy) mark(active.hash, "uncertain");
-        busy = false;
-        active = null;
+        holdActive();
         running = false;
-        handler.removeCallbacks(scanRunnable);
+        resumeAfterPageLoad = false;
+        WatchService.recordStop(this, "User paused watching");
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("watching", false).apply();
         stopService(new Intent(this, WatchService.class));
         runButton.setText("Start watching");
@@ -238,67 +268,44 @@ public class MainActivity extends Activity {
         showStatus("Paused. Any active request is held; check the chat before retrying.");
     }
 
-    private final Runnable scanRunnable = new Runnable() {
+    boolean canAcceptJob() { return running && pageReady && !busy; }
+    void acceptJob(WatchService.Job job) {
+        if (canAcceptJob()) beginJob(job);
+    }
+
+    private final Runnable replyTick = new Runnable() {
         @Override public void run() {
-            if (!running) return;
-            if (!busy) {
-                Job next = findNextJob();
-                if (next != null) beginJob(next);
-            } else if (active != null) {
-                checkReply();
-            }
-            handler.postDelayed(this, busy ? 1200 : SCAN_MS);
+            if (!running || !busy || active == null) return;
+            checkReply();
+            handler.postDelayed(this, 1200);
         }
     };
 
-    private Job findNextJob() {
-        try {
-            for (Document d : listDocuments(inputTree)) {
-                String lowerName = d.name.toLowerCase(Locale.ROOT);
-                if (!lowerName.endsWith(".txt") || lowerName.endsWith(".response.txt")) continue;
-                String rawPrompt = readText(d.uri);
-                if (rawPrompt.trim().isEmpty()) continue;
-                String hash = sha256(d.name + "\n" + rawPrompt);
-                String prompt = rawPrompt;
-                String providerHeader = "PHONE-CHAT-PROVIDER: ";
-                if (prompt.startsWith(providerHeader)) {
-                    int lineEnd = prompt.indexOf('\n');
-                    String requiredProvider = lineEnd < 0 ? prompt.substring(providerHeader.length()).trim()
-                            : prompt.substring(providerHeader.length(), lineEnd).trim();
-                    if (!requiredProvider.equals(selectedProvider)) {
-                        showStatus("Request is for " + requiredProvider + ", but " + selectedProvider + " is selected. Switch chatbots before continuing.");
-                        return null;
-                    }
-                    prompt = lineEnd < 0 ? "" : prompt.substring(lineEnd + 1).replaceFirst("\\A\\s*\\n", "");
-                }
-                if (completed.contains(hash) || wasUncertain(hash)) continue;
-                String outputName = d.name.replaceFirst("(?i)\\.txt$", "") + "_" + hash.substring(0, 8) + ".response.txt";
-                if (containsName(outputTree, outputName)) {
-                    completed.add(hash);
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putStringSet("completed", new HashSet<>(completed)).putString("state_" + hash, "done").apply();
-                    continue;
-                }
-                return new Job(d.uri, d.name, hash, prompt);
-            }
-        } catch (Exception e) { showStatus("Folder read error: " + e.getMessage()); }
-        return null;
-    }
-
-    private void beginJob(Job job) {
+    private void beginJob(WatchService.Job job) {
         String currentUrl = web.getUrl();
         if (currentUrl == null || !currentUrl.startsWith(providerUrl())) {
             showStatus("Open " + selectedProvider + " and sign in before starting a request."); return;
         }
         busy = true; active = job; stableTicks = 0; responseTicks = 0; lastCandidate = ""; enterFallbackUsed = false;
-        mark(job.hash, "processing");
+        if (!getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString("state_" + job.hash, "processing").commit()) {
+            busy = false;
+            active = null;
+            WatchService.recordStop(this, "Processing stopped: could not persist request state");
+            showStatus("Could not save request state. Nothing was sent.");
+            return;
+        }
+        handler.removeCallbacks(replyTick);
+        handler.postDelayed(replyTick, 1200);
         showStatus("Sending: " + job.name);
         web.evaluateJavascript(readAssistantScript(), value -> {
+            if (active != job || !busy) return;
             baseline = parseString(value);
             submitJob(job);
         });
     }
 
-    private void submitJob(Job job) {
+    private void submitJob(WatchService.Job job) {
         String script = "(() => {" +
             "const visible=e=>!!(e&&e.getClientRects().length);" +
             "const els=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(visible);" +
@@ -312,6 +319,7 @@ public class MainActivity extends Activity {
             "if(!send){let n=e;for(let i=0;i<10&&n;i++,n=n.parentElement){const er=e.getBoundingClientRect();const inside=[...n.querySelectorAll('button,[role=button],[tabindex=\"0\"]')].filter(usable);if(inside.length>=2){const row=inside.filter(x=>x.getBoundingClientRect().top>=er.top-4);const picks=row.length?row:inside;picks.sort((x,y)=>y.getBoundingClientRect().right-x.getBoundingClientRect().right);send=picks[0];break;}}}" +
             "if(!send)return 'NO_SEND_BUTTON';send.focus();send.click();return 'CLICKED_SEND';})()";
         web.evaluateJavascript(script, value -> {
+            if (active != job || !busy) return;
             if (value != null && value.contains("NO_COMPOSER")) {
                 mark(job.hash, "uncertain"); busy = false; active = null;
                 showStatus("Couldn't identify " + selectedProvider + "'s prompt box. This request was held, not discarded.");
@@ -325,7 +333,7 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void verifySubmission(Job job) {
+    private void verifySubmission(WatchService.Job job) {
         if (active != job || !busy) return;
         String script = "(() => {const v=e=>!!(e&&e.getClientRects().length);" +
             "const e=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(v).slice(-1)[0];" +
@@ -390,13 +398,13 @@ public class MainActivity extends Activity {
         "  return hunks > 0 && oldCount === 0 && newCount === 0;" +
         "}";
 
-    private boolean isCodeJob(Job job) {
+    private boolean isCodeJob(WatchService.Job job) {
         return job.prompt.endsWith("Do not include prose, shell commands, or anything outside the diff block.");
     }
 
     private void checkReply() {
         responseTicks++;
-        Job job = active;
+        WatchService.Job job = active;
         if (job == null) return;
         boolean code = isCodeJob(job);
         if (responseTicks > 600) {
@@ -442,7 +450,7 @@ public class MainActivity extends Activity {
     }
 
     private void finishJob(String answer) {
-        Job done = active;
+        WatchService.Job done = active;
         if (done == null) return;
         try {
             String base = done.name.replaceFirst("(?i)\\.txt$", "");
@@ -458,11 +466,6 @@ public class MainActivity extends Activity {
     private void holdUncertain(String message) {
         if (active != null) mark(active.hash, "uncertain");
         busy = false; active = null; showStatus(message + " The input stays in the folder; check the chat and output before retrying.");
-    }
-
-    private boolean wasUncertain(String hash) {
-        return "uncertain".equals(getSharedPreferences(PREFS, MODE_PRIVATE).getString("state_" + hash, "")) ||
-               "processing".equals(getSharedPreferences(PREFS, MODE_PRIVATE).getString("state_" + hash, ""));
     }
 
     private void mark(String hash, String state) {
@@ -541,11 +544,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private boolean containsName(Uri tree, String name) throws Exception {
-        for (Document d : listDocuments(tree)) if (name.equals(d.name)) return true;
-        return false;
-    }
-
     private static String sha256(String value) throws Exception {
         byte[] bytes = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
         StringBuilder b = new StringBuilder(); for (byte x : bytes) b.append(String.format(Locale.ROOT, "%02x", x)); return b.toString();
@@ -558,9 +556,19 @@ public class MainActivity extends Activity {
 
     private void showStatus(String text) { if (status != null) status.setText(text); }
 
-    @Override protected void onDestroy() {
+    private void holdActive() {
         if (active != null && busy) mark(active.hash, "uncertain");
-        handler.removeCallbacks(scanRunnable);
+        busy = false;
+        active = null;
+        handler.removeCallbacks(replyTick);
+    }
+
+    @Override protected void onDestroy() {
+        if (running || resumeAfterPageLoad) WatchService.recordStop(this, "Activity destroyed; folder service remains independent");
+        destroyed = true;
+        WatchService.detach(this);
+        holdActive();
+        handler.removeCallbacksAndMessages(null);
         running = false;
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (web != null) { web.stopLoading(); web.destroy(); }
