@@ -1,6 +1,25 @@
 package local.deepseek.agent;
 
 import android.app.Notification;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.DocumentsContract;
+import android.provider.Settings;
+import android.util.Log;
+import java.io.*;
+import java.lang.ref.WeakReference;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -9,10 +28,52 @@ import android.content.Intent;
 import android.os.Build;
 import android.os.IBinder;
 
-/** Keeps the user-started folder watcher process visible to Android. */
+/** Owns folder discovery independently of the chatbot Activity. */
 public final class WatchService extends Service {
     private static final String CHANNEL_ID = "folder_watcher";
     private static final int NOTIFICATION_ID = 4101;
+
+    private static final String PROMPT_CHANNEL = "folder_prompt_ready";
+    private static final int PROMPT_ID = 4102;
+    private static WeakReference<MainActivity> activity = new WeakReference<>(null);
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final java.util.concurrent.ExecutorService scanner =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private String alertedHash;
+    private String lastScanError;
+    private String stopReason = "Android stopped the folder service";
+    private boolean started;
+    private boolean scanScheduled;
+
+    static final class Job {
+        final String name, hash, prompt;
+        Job(String name, String hash, String prompt) {
+            this.name = name;
+            this.hash = hash;
+            this.prompt = prompt;
+        }
+    }
+
+    private static final class Document {
+        final Uri uri;
+        final String name;
+        Document(Uri uri, String name) { this.uri = uri; this.name = name; }
+    }
+
+    static void attach(MainActivity current) { activity = new WeakReference<>(current); }
+    static void detach(MainActivity current) {
+        if (activity.get() == current) activity.clear();
+    }
+
+    static synchronized void recordStop(Context context, String reason) {
+        try (FileOutputStream out = context.openFileOutput("watch-status.log", Context.MODE_APPEND)) {
+            out.write((Instant.now() + " " + reason + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.w("FolderWatcher", "Could not write watcher status", e);
+        }
+    }
+
+    private SharedPreferences state() { return getSharedPreferences("agent_state", MODE_PRIVATE); }
 
     @Override public void onCreate() {
         super.onCreate();
@@ -21,10 +82,159 @@ public final class WatchService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        // START_STICKY asks Android to recreate the visible service after process
-        // reclamation. The Activity/WebView still needs to be reopened by the
-        // user if Android destroyed that UI.
+        if (!state().getBoolean("watching", false)) {
+            stopReason = "Watching is paused";
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (!started) {
+            if (state().getBoolean("service_running", false)) {
+                recordStop(this, "Previous service ended without a shutdown callback; cause unknown");
+            }
+            state().edit().putBoolean("service_running", true).commit();
+            started = true;
+        }
+        if (!scanScheduled) {
+            scanScheduled = true;
+            handler.post(scan);
+        }
         return START_STICKY;
+    }
+
+    private final Runnable scan = new Runnable() {
+        @Override public void run() {
+            if (!state().getBoolean("watching", false)) {
+                stopReason = "Watching was paused";
+                stopSelf();
+                return;
+            }
+            MainActivity current = activity.get();
+            if (current != null && !current.canAcceptJob()) {
+                handler.postDelayed(this, 4000);
+                return;
+            }
+            String folder = state().getString("shared_tree", null);
+            String provider = state().getString("chatbot_provider", "DeepSeek");
+            scanner.execute(() -> {
+                Job candidate = null;
+                String failure = null;
+                try { candidate = findNextJob(folder, provider); }
+                catch (Exception e) { failure = "Folder scan interrupted: " + e.getClass().getSimpleName(); }
+                Job job = candidate;
+                String reason = failure;
+                handler.post(() -> {
+                    if (scanner.isShutdown() || !state().getBoolean("watching", false)) return;
+                    if (reason != null && !reason.equals(lastScanError)) recordStop(WatchService.this, reason);
+                    lastScanError = reason;
+                    if (reason == null && java.util.Objects.equals(folder, state().getString("shared_tree", null))
+                            && provider.equals(state().getString("chatbot_provider", "DeepSeek"))) dispatch(job);
+                    handler.removeCallbacks(scan);
+                    handler.postDelayed(scan, 4000);
+                });
+            });
+        }
+    };
+
+    private void dispatch(Job job) {
+        MainActivity current = activity.get();
+        if (current != null && !current.canAcceptJob()) return;
+        if (job != null && !state().getString("state_" + job.hash, "").isEmpty()) return;
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (job == null || current != null) {
+            alertedHash = null;
+            manager.cancel(PROMPT_ID);
+            if (job != null) current.acceptJob(job);
+        } else if (!job.hash.equals(alertedHash)) {
+            alertedHash = job.hash;
+            if (Settings.canDrawOverlays(WatchService.this)) {
+                try { startActivity(openActivity()); }
+                catch (RuntimeException e) {
+                    recordStop(WatchService.this, "Automatic reopening failed: " + e.getClass().getSimpleName());
+                }
+            }
+            // Android may silently decline a launch. Give the Activity
+            // time to attach, then leave a notification if it did not.
+            handler.postDelayed(() -> {
+                if (activity.get() == null && job.hash.equals(alertedHash)
+                        && state().getBoolean("watching", false)) {
+                    if (!manager.areNotificationsEnabled()) {
+                        recordStop(WatchService.this, "Prompt waiting; notifications disabled and Activity unavailable");
+                    }
+                    manager.notify(PROMPT_ID, new Notification.Builder(WatchService.this, PROMPT_CHANNEL)
+                            .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+                            .setContentTitle("Prompt ready — tap to run")
+                            .setContentText("Open Chatbot Folder Agent to process the waiting prompt.")
+                            .setContentIntent(openPendingIntent())
+                            .setAutoCancel(true).build());
+                }
+            }, Settings.canDrawOverlays(WatchService.this) ? 3000 : 0);
+        }
+    }
+
+    private Job findNextJob(String folder, String provider) throws Exception {
+        SharedPreferences prefs = state();
+        if (folder == null) throw new IOException("Folder not selected");
+        List<Document> documents = listDocuments(Uri.parse(folder));
+        Set<String> names = new HashSet<>();
+        for (Document document : documents) names.add(document.name);
+        Set<String> completed = prefs.getStringSet("completed", java.util.Collections.emptySet());
+        for (Document document : documents) {
+            String lower = document.name.toLowerCase(Locale.ROOT);
+            if (!lower.endsWith(".txt") || lower.endsWith(".response.txt") || lower.startsWith(".")) continue;
+            String prompt = readText(document.uri);
+            if (prompt.trim().isEmpty()) continue;
+            String hash = sha256(document.name + "\n" + prompt);
+            if (completed.contains(hash) || !prefs.getString("state_" + hash, "").isEmpty()) continue;
+            String response = document.name.substring(0, document.name.length() - 4)
+                    + "_" + hash.substring(0, 8) + ".response.txt";
+            if (names.contains(response)) continue;
+            String header = "PHONE-CHAT-PROVIDER: ";
+            if (prompt.startsWith(header)) {
+                int end = prompt.indexOf('\n');
+                if (end < 0 || !provider.equals(prompt.substring(header.length(), end).trim())) continue;
+                prompt = prompt.substring(end + 1).replaceFirst("\\A\\s*\\n", "");
+            }
+            if (!prompt.trim().isEmpty()) return new Job(document.name, hash, prompt);
+        }
+        return null;
+    }
+
+    private List<Document> listDocuments(Uri tree) throws Exception {
+        List<Document> result = new ArrayList<>();
+        String rootId = DocumentsContract.getTreeDocumentId(tree);
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, rootId);
+        String[] cols = {DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE};
+        try (Cursor c = getContentResolver().query(children, cols, null, null, null)) {
+            if (c == null) throw new IOException("Folder query returned no cursor");
+            while (c.moveToNext()) {
+                String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
+                if (name != null && !DocumentsContract.Document.MIME_TYPE_DIR.equals(mime))
+                    result.add(new Document(DocumentsContract.buildDocumentUriUsingTree(tree, id), name));
+            }
+        }
+        return result;
+    }
+
+    private String readText(Uri uri) throws Exception {
+        StringBuilder b = new StringBuilder();
+        try (InputStream in = getContentResolver().openInputStream(uri); BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            char[] buf = new char[4096]; int n; while ((n = r.read(buf)) > 0) b.append(buf, 0, n);
+        }
+        return b.toString();
+    }
+
+    private static String sha256(String value) throws Exception {
+        byte[] bytes = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+        StringBuilder b = new StringBuilder(); for (byte x : bytes) b.append(String.format(Locale.ROOT, "%02x", x)); return b.toString();
+    }
+
+    @Override public void onDestroy() {
+        scanner.shutdownNow();
+        handler.removeCallbacksAndMessages(null);
+        getSystemService(NotificationManager.class).cancel(PROMPT_ID);
+        recordStop(this, stopReason);
+        if (started) state().edit().putBoolean("service_running", false).commit();
+        super.onDestroy();
     }
 
     @Override public IBinder onBind(Intent intent) {
@@ -39,21 +249,32 @@ public final class WatchService extends Service {
                     NotificationManager.IMPORTANCE_LOW);
             channel.setDescription("Shows when the chatbot folder watcher is active.");
             NotificationManager manager = getSystemService(NotificationManager.class);
-            if (manager != null) manager.createNotificationChannel(channel);
+            if (manager != null) {
+                manager.createNotificationChannel(channel);
+                manager.createNotificationChannel(new NotificationChannel(
+                        PROMPT_CHANNEL, "Prompts waiting", NotificationManager.IMPORTANCE_HIGH));
+            }
         }
     }
 
-    private Notification buildNotification() {
+    private Intent openActivity() {
         Intent openApp = new Intent(this, MainActivity.class);
         openApp.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                 | Intent.FLAG_ACTIVITY_CLEAR_TOP
                 | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        PendingIntent content = PendingIntent.getActivity(
+        return openApp;
+    }
+
+    private PendingIntent openPendingIntent() {
+        return PendingIntent.getActivity(
                 this,
                 0,
-                openApp,
+                openActivity(),
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
+    }
+
+    private Notification buildNotification() {
         Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
@@ -61,7 +282,7 @@ public final class WatchService extends Service {
                 .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
                 .setContentTitle("Chatbot Folder Agent is watching")
                 .setContentText("Tap to reopen the chatbot and resume folder processing.")
-                .setContentIntent(content)
+                .setContentIntent(openPendingIntent())
                 .setOngoing(true)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .build();
