@@ -6,7 +6,7 @@ This project connects a private GitHub Issues queue to a phone folder agent. The
 
 - A private bridge repository, such as `someonee12345678-hue/deepseek-phone-bridge`.
 - Termux with `gh` authenticated as the allowed issue owner and Python installed.
-- The Android Chatbot Folder Agent open, signed in to the selected chatbot, and watching the shared prompts/replies folder.
+- The Android Chatbot Folder Agent open, signed in to the selected chatbot, and watching the shared prompts/replies folder. Version 0.4.11 adds a foreground watcher notification and restores the saved watch state when the app is reopened.
 - DeepSeek code requests use one managed checkout per approved target. Claude code requests still use `--code-repo`.
 
 The bridge only accepts owner-authored issues in its protocol. It does not execute issue text or chatbot output as shell commands.
@@ -81,6 +81,7 @@ If validation, commit, push, or PR creation fails, the issue stays open and the 
 - Keep the bridge repository private: it carries prompts and replies.
 - Issue text is passed as plain text to the selected chat site; it is not executed.
 - If the app is paused, prompts wait in the shared folder. The bridge does not open the app or tap controls.
+- The app-side foreground service improves survival while it is backgrounded. If Android kills the app process, tap its watcher notification to reopen the WebView; saved watching state resumes after the provider page loads. Force-stop or reboot still requires opening the app again. This is best-effort UI automation, not a guaranteed 24/7 service.
 - If submission or answer detection is uncertain, inspect the chat and response file before retrying to avoid duplicate work.
 - The response file ends in `.response.txt`; the phone app skips it when scanning for new prompts.
 - ChatGPT or Claude can create/read issue requests through their GitHub integrations, but neither has direct access to the phone's Termux process. Termux is the local transport.

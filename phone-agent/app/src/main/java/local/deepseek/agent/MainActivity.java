@@ -64,6 +64,7 @@ public class MainActivity extends Activity {
     private int stableTicks = 0;
     private int responseTicks = 0;
     private boolean enterFallbackUsed = false;
+    private boolean resumeAfterPageLoad = false;
 
     private static final class Job {
         final Uri uri;
@@ -86,9 +87,12 @@ public class MainActivity extends Activity {
             outputTree = inputTree;
         }
         completed.addAll(prefs.getStringSet("completed", new HashSet<>()));
+        resumeAfterPageLoad = prefs.getBoolean("watching", false) && inputTree != null;
         buildUi();
         web.loadUrl(providerUrl());
-        showStatus("Sign in to " + selectedProvider + " in this app. Choose one shared folder for prompts and replies, then tap Start.");
+        showStatus(resumeAfterPageLoad
+                ? "Restoring the saved watcher state…"
+                : "Sign in to " + selectedProvider + " in this app. Choose one shared folder for prompts and replies, then tap Start.");
     }
 
     private void buildUi() {
@@ -129,6 +133,10 @@ public class MainActivity extends Activity {
             }
             @Override public void onPageFinished(WebView view, String url) {
                 showStatus(selectedProvider + " page loaded. Sign in here if needed; keep this app open while it watches.");
+                if (resumeAfterPageLoad) {
+                    resumeAfterPageLoad = false;
+                    handler.postDelayed(() -> startWatching(true), 700);
+                }
             }
         });
         root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -186,18 +194,48 @@ public class MainActivity extends Activity {
 
     private void toggleRun() {
         if (running) {
-            running = false; runButton.setText("Start watching");
-            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            showStatus("Paused. Current request is held; it will not be resent automatically.");
+            pauseWatching();
             return;
         }
+        startWatching(false);
+    }
+
+    private void startWatching(boolean restored) {
+        if (running) return;
         if (inputTree == null || outputTree == null) {
-            showStatus("Choose one shared folder first. Termux and this app must both have access to it."); return;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("watching", false).apply();
+            showStatus("Choose one shared folder first. Termux and this app must both have access to it.");
+            return;
         }
-        running = true; runButton.setText("Pause watching");
+        try {
+            startForegroundService(new Intent(this, WatchService.class));
+        } catch (RuntimeException e) {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("watching", false).apply();
+            showStatus("Could not start the persistent watcher: " + e.getMessage());
+            return;
+        }
+        running = true;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("watching", true).apply();
+        runButton.setText("Pause watching");
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        showStatus("Watching for .txt prompts. Keep " + selectedProvider + " signed in and this app open.");
+        showStatus(restored
+                ? "Watcher restored. If a request was interrupted, check the chat before retrying it."
+                : "Watching for .txt prompts. Keep " + selectedProvider + " signed in. Android will show a watcher notification.");
+        handler.removeCallbacks(scanRunnable);
         handler.post(scanRunnable);
+    }
+
+    private void pauseWatching() {
+        if (active != null && busy) mark(active.hash, "uncertain");
+        busy = false;
+        active = null;
+        running = false;
+        handler.removeCallbacks(scanRunnable);
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("watching", false).apply();
+        stopService(new Intent(this, WatchService.class));
+        runButton.setText("Start watching");
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        showStatus("Paused. Any active request is held; check the chat before retrying.");
     }
 
     private final Runnable scanRunnable = new Runnable() {
@@ -521,6 +559,8 @@ public class MainActivity extends Activity {
     private void showStatus(String text) { if (status != null) status.setText(text); }
 
     @Override protected void onDestroy() {
+        if (active != null && busy) mark(active.hash, "uncertain");
+        handler.removeCallbacks(scanRunnable);
         running = false;
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (web != null) { web.stopLoading(); web.destroy(); }
