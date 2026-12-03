@@ -8,7 +8,6 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
-import android.view.KeyEvent;
 import android.provider.DocumentsContract;
 import android.view.View;
 import android.view.WindowManager;
@@ -47,6 +46,10 @@ public class MainActivity extends Activity {
     private boolean destroyed;
     private static final String PREFS = "agent_state";
     private static final String PROVIDER_DEEPSEEK = "DeepSeek";
+    private static final long SEND_BUTTON_POLL_MS = 250;
+    private static final long SEND_BUTTON_TIMEOUT_MS = 10000;
+    private static final long SUBMIT_VERIFY_POLL_MS = 500;
+    private static final long SUBMIT_VERIFY_TIMEOUT_MS = 10000;
     private static final String PROVIDER_CLAUDE = "Claude";
     private final Handler handler = new Handler();
     private final Set<String> completed = new HashSet<>();
@@ -64,7 +67,7 @@ public class MainActivity extends Activity {
     private String lastCandidate = "";
     private int stableTicks = 0;
     private int responseTicks = 0;
-    private boolean enterFallbackUsed = false;
+    private int userMessagesBeforeSend = 0;
     private boolean resumeAfterPageLoad = false;
 
     @Override public void onCreate(Bundle state) {
@@ -286,7 +289,7 @@ public class MainActivity extends Activity {
         if (currentUrl == null || !currentUrl.startsWith(providerUrl())) {
             showStatus("Open " + selectedProvider + " and sign in before starting a request."); return;
         }
-        busy = true; active = job; stableTicks = 0; responseTicks = 0; lastCandidate = ""; enterFallbackUsed = false;
+        busy = true; active = job; stableTicks = 0; responseTicks = 0; lastCandidate = ""; userMessagesBeforeSend = 0;
         if (!getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString("state_" + job.hash, "processing").commit()) {
             busy = false;
@@ -313,60 +316,93 @@ public class MainActivity extends Activity {
             "const p=" + JSONObject.quote(job.prompt) + ";" +
             "if(e.isContentEditable){e.focus();e.textContent=p;}else{const s=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value')?.set;s?s.call(e,p):e.value=p;}" +
             "e.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:p}));e.dispatchEvent(new Event('change',{bubbles:true}));" +
-            "const usable=x=>visible(x)&&!x.disabled&&x.getAttribute('aria-disabled')!=='true';" +
-            "const all=[...document.querySelectorAll('button,[role=button],[tabindex=\"0\"]')].filter(usable);" +
-            "let send=all.find(x=>/send|submit|发送/i.test((x.getAttribute('aria-label')||'')+' '+(x.title||'')+' '+(x.innerText||'')+' '+(x.getAttribute('data-testid')||'')));" +
-            "if(!send){let n=e;for(let i=0;i<10&&n;i++,n=n.parentElement){const er=e.getBoundingClientRect();const inside=[...n.querySelectorAll('button,[role=button],[tabindex=\"0\"]')].filter(usable);if(inside.length>=2){const row=inside.filter(x=>x.getBoundingClientRect().top>=er.top-4);const picks=row.length?row:inside;picks.sort((x,y)=>y.getBoundingClientRect().right-x.getBoundingClientRect().right);send=picks[0];break;}}}" +
-            "if(!send)return 'NO_SEND_BUTTON';send.focus();send.click();return 'CLICKED_SEND';})()";
+            "const userSel='[data-message-role=user],[data-message-author-role=user],[data-role=user],[data-testid=user-message],[class*=user-message]';" +
+            "const count=[...document.querySelectorAll(userSel)].filter(visible).length;" +
+            "return 'FILLED:'+count;})()";
         web.evaluateJavascript(script, value -> {
             if (active != job || !busy) return;
-            if (value != null && value.contains("NO_COMPOSER")) {
+            String result = parseString(value);
+            if (result.contains("NO_COMPOSER")) {
                 mark(job.hash, "uncertain"); busy = false; active = null;
                 showStatus("Couldn't identify " + selectedProvider + "'s prompt box. This request was held, not discarded.");
-            } else if (value != null && value.contains("NO_SEND_BUTTON")) {
-                mark(job.hash, "uncertain"); busy = false; active = null;
-                showStatus("Prompt filled, but couldn't find " + selectedProvider + "'s send button. Request held; tap Retry after fixing.");
             } else {
-                showStatus("Tried the send control; checking that " + selectedProvider + " accepted it…");
-                handler.postDelayed(() -> verifySubmission(job), 1800);
+                userMessagesBeforeSend = parseUserCount(result);
+                waitForSendButton(job, System.currentTimeMillis() + SEND_BUTTON_TIMEOUT_MS);
             }
         });
     }
 
-    private void verifySubmission(WatchService.Job job) {
+    private void waitForSendButton(WatchService.Job job, long deadline) {
+        if (active != job || !busy) return;
+        String script = "(() => {" +
+            "const visible=e=>!!(e&&e.getClientRects().length);" +
+            "const els=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(visible);" +
+            "const e=els[els.length-1]; if(!e) return 'NO_COMPOSER';" +
+            "const composer=e.getBoundingClientRect();" +
+            "const skip=x=>{const t=((x.getAttribute('aria-label')||'')+' '+(x.title||'')+' '+(x.innerText||'')+' '+(x.getAttribute('data-testid')||'')).toLowerCase();return /attach|upload|file|paperclip|mic|voice|audio|record|deepthink|deep think|search|think|plus/.test(t)||!!x.querySelector('input[type=file]');};" +
+            "const all=[...document.querySelectorAll('button,[role=button],[tabindex=\"0\"]')].filter(x=>visible(x)&&!skip(x));" +
+            "const pool=all.filter(x=>x.getBoundingClientRect().top>=composer.top-4); if(!pool.length) return 'NO_SEND_BUTTON';" +
+            "pool.sort((a,b)=>{const ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();return (rb.right-ra.right)||(rb.bottom-ra.bottom);});" +
+            "const send=pool[0];" +
+            "if(send.disabled||send.getAttribute('aria-disabled')==='true') return 'SEND_DISABLED';" +
+            "const desc=(send.getAttribute('aria-label')||send.title||send.innerText||send.getAttribute('data-testid')||'button').replace(/\\s+/g,' ').trim().slice(0,40);" +
+            "send.focus();send.click();return 'CLICKED_SEND:'+desc;})()";
+        web.evaluateJavascript(script, value -> {
+            if (active != job || !busy) return;
+            String result = parseString(value);
+            if (result.contains("NO_COMPOSER")) {
+                mark(job.hash, "uncertain"); busy = false; active = null;
+                showStatus("Couldn't identify " + selectedProvider + "'s prompt box. This request was held, not discarded.");
+            } else if (result.contains("CLICKED_SEND")) {
+                String desc = result.contains(":") ? result.substring(result.indexOf(':') + 1) : "send control";
+                showStatus("Clicked " + desc + "; checking that " + selectedProvider + " accepted it…");
+                verifySubmission(job, System.currentTimeMillis() + SUBMIT_VERIFY_TIMEOUT_MS);
+            } else if (System.currentTimeMillis() >= deadline) {
+                mark(job.hash, "uncertain"); busy = false; active = null;
+                showStatus("Prompt filled, but " + selectedProvider + "'s send button never became enabled. Request held; not sent.");
+            } else {
+                handler.postDelayed(() -> waitForSendButton(job, deadline), SEND_BUTTON_POLL_MS);
+            }
+        });
+    }
+
+    private static int parseUserCount(String result) {
+        int colon = result.indexOf(':');
+        if (colon < 0) return 0;
+        try { return Integer.parseInt(result.substring(colon + 1).trim()); }
+        catch (NumberFormatException e) { return 0; }
+    }
+
+    private void verifySubmission(WatchService.Job job, long deadline) {
         if (active != job || !busy) return;
         String script = "(() => {const v=e=>!!(e&&e.getClientRects().length);" +
             "const e=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(v).slice(-1)[0];" +
-            "if(!e)return 'NO_COMPOSER';const t=e.isContentEditable?(e.innerText||e.textContent||''):(e.value||'');" +
-            "return t.trim()?'STILL_FILLED':'CLEARED';})()";
+            "const t=e?(e.isContentEditable?(e.innerText||e.textContent||''):(e.value||'')):'';" +
+            "const userSel='[data-message-role=user],[data-message-author-role=user],[data-role=user],[data-testid=user-message],[class*=user-message]';" +
+            "const count=[...document.querySelectorAll(userSel)].filter(v).length;" +
+            "return JSON.stringify({cleared:!t.trim(),count});})()";
         web.evaluateJavascript(script, value -> {
-            String result = parseString(value);
             if (active != job || !busy) return;
-            if (result.contains("STILL_FILLED")) {
-                if (!enterFallbackUsed) {
-                    enterFallbackUsed = true;
-                    showStatus("Send control did not submit; trying Enter once…");
-                    web.requestFocus();
-                    web.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER));
-                    web.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER));
-                    handler.postDelayed(() -> verifySubmission(job), 1200);
-                } else {
-                    mark(job.hash, "uncertain"); busy = false; active = null;
-                    showStatus(selectedProvider + " still has the prompt in its box; it was not sent. Request held.");
-                }
-            } else if (result.contains("CLEARED") || result.contains("NO_COMPOSER")) {
-                if (result.equals("CLEARED")) {
-                    try {
-                        String base = job.name.replaceFirst("(?i)\\.txt$", "");
-                        writeAtomically(outputTree, base + "_" + job.hash.substring(0, 8) + ".sent", "sent\n");
-                    } catch (Exception ignored) {
-                        // The poller can also confirm submission when it receives a reply.
-                    }
+            boolean cleared = false;
+            int count = userMessagesBeforeSend;
+            try {
+                JSONObject state = new JSONObject(parseString(value));
+                cleared = state.optBoolean("cleared", false);
+                count = state.optInt("count", userMessagesBeforeSend);
+            } catch (Exception ignored) {}
+            if (cleared || count > userMessagesBeforeSend) {
+                try {
+                    String base = job.name.replaceFirst("(?i)\\.txt$", "");
+                    writeAtomically(outputTree, base + "_" + job.hash.substring(0, 8) + ".sent", "sent\n");
+                } catch (Exception ignored) {
+                    // The poller can also confirm submission when it receives a reply.
                 }
                 showStatus("Request submitted. Waiting for " + selectedProvider + " to finish…");
-            } else {
+            } else if (System.currentTimeMillis() >= deadline) {
                 mark(job.hash, "uncertain"); busy = false; active = null;
-                showStatus("Could not verify the send. Request held to avoid a duplicate.");
+                showStatus(selectedProvider + " still has the prompt in its box and no new user message appeared; it was not sent. Request held.");
+            } else {
+                handler.postDelayed(() -> verifySubmission(job, deadline), SUBMIT_VERIFY_POLL_MS);
             }
         });
     }
