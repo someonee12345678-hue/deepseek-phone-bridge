@@ -138,7 +138,7 @@ public final class WatchService extends Service {
     private void dispatch(Job job) {
         MainActivity current = activity.get();
         if (current != null && !current.canAcceptJob()) return;
-        if (job != null && !state().getString("state_" + job.hash, "").isEmpty()) return;
+        if (job != null && !isEligible(state(), job.hash)) return;
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (job == null || current != null) {
             alertedHash = null;
@@ -171,6 +171,14 @@ public final class WatchService extends Service {
         }
     }
 
+    /** New prompts, and held prompts whose automatic retry time has come, may be sent. */
+    static boolean isEligible(SharedPreferences prefs, String hash) {
+        String state = prefs.getString("state_" + hash, "");
+        if (state.isEmpty()) return true;
+        return "retry_wait".equals(state)
+                && prefs.getLong("retry_at_" + hash, Long.MAX_VALUE) <= System.currentTimeMillis();
+    }
+
     private Job findNextJob(String folder, String provider) throws Exception {
         SharedPreferences prefs = state();
         if (folder == null) throw new IOException("Folder not selected");
@@ -184,7 +192,7 @@ public final class WatchService extends Service {
             String prompt = readText(document.uri);
             if (prompt.trim().isEmpty()) continue;
             String hash = sha256(document.name + "\n" + prompt);
-            if (completed.contains(hash) || !prefs.getString("state_" + hash, "").isEmpty()) continue;
+            if (completed.contains(hash) || !isEligible(prefs, hash)) continue;
             String response = document.name.substring(0, document.name.length() - 4)
                     + "_" + hash.substring(0, 8) + ".response.txt";
             if (names.contains(response)) continue;

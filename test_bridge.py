@@ -80,6 +80,32 @@ class RoutingTests(unittest.TestCase):
             self.assertIn("Answer using synthetic data.", saved)
             self.assertEqual(state["jobs"]["901"]["status"], "waiting_for_phone_reply")
 
+    def test_phone_failed_marker_is_reported_on_the_issue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_path = root / "state.json"
+            state = {"schema": 1, "jobs": {}}
+            issue = {
+                "number": 902,
+                "title": "[Builder-Text] Synthetic handoff",
+                "author": {"login": "owner"},
+                "body": "UNIVERSAL-BUILDER-JOB/1\nTASK: text\nPROVIDER: DeepSeek\n\nPROMPT:\n"
+                        "Answer using synthetic data.",
+            }
+            bridge.process_issue(issue, QUEUE, "owner", root / "in", root / "out",
+                                 None, state, state_path)
+            response_name = state["jobs"]["902"]["output"]
+            (root / "out").mkdir(exist_ok=True)
+            (root / "out" / response_name.replace(".response.txt", ".failed")).write_text(
+                "failed after 4 attempts: send button never accepted the prompt\n", encoding="utf-8")
+            with patch.object(bridge, "report_code_state") as report:
+                bridge.process_issue(issue, QUEUE, "owner", root / "in", root / "out",
+                                     None, state, state_path)
+            report.assert_called_once()
+            args = report.call_args.args
+            self.assertEqual(args[2], "phone-failed")
+            self.assertIn("send button never accepted the prompt", args[3])
+
     def test_poll_retry_delay_uses_capped_backoff_and_rejects_bad_values(self):
         self.assertEqual(bridge.poll_retry_delay(20, 1), 20)
         self.assertEqual(bridge.poll_retry_delay(20, 2), 40)
