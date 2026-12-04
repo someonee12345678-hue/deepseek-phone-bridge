@@ -848,9 +848,35 @@ def process_apk_issue(issue, repo, owner, state, state_path, source, approved_he
         status = "failed"
         detail = str(exc) if isinstance(exc, ApkBuildError) else "Local file operation failed."
         result = f"APK build failed: {detail} Local log, if created: apk-build-{number}.log."
+    if status == "complete":
+        result += publish_apk_release(repo, number, approved_head)
     state["jobs"][key].update(status=status, result=result)
     atomic_json(state_path, state)
     report_code_state(repo, number, "apk-result", result)
+    if status == "complete":
+        # A finished build request left open blocks the next one (seen 3-4 Dec), so close it.
+        try:
+            run_gh(["issue", "close", str(number), "--repo", repo, "--reason", "completed"])
+        except (BridgeError, OSError, subprocess.SubprocessError):
+            print(f"Issue #{number}: build finished but the issue could not be closed.")
+
+
+def publish_apk_release(repo: str, number: int, approved_head: str) -> str:
+    """Attach the built APK to a release in the private bridge repo, so Obtainium can install it.
+
+    Returns a line to append to the build result. A failure here never fails the build.
+    """
+    filename = f"ChatbotFolderAgent-{approved_head[:10]}-issue-{number}.apk"
+    apk = Path.home() / "storage/downloads" / filename
+    tag = f"apk-{approved_head[:10]}-{number}"
+    try:
+        run_gh(["release", "create", tag, str(apk), "--repo", repo,
+                "--title", f"Folder Agent {approved_head[:10]} (build #{number})",
+                "--notes", f"Built on the phone from {approved_head}. Install with Obtainium.",
+                "--target", approved_head])
+    except (BridgeError, OSError, subprocess.SubprocessError):
+        return "\nRelease: not published (Downloads copy is still there)."
+    return f"\nRelease: {tag} (Obtainium can install it)."
 
 
 def main() -> int:

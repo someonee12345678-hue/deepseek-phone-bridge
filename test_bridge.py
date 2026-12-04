@@ -80,6 +80,41 @@ class RoutingTests(unittest.TestCase):
             self.assertIn("Answer using synthetic data.", saved)
             self.assertEqual(state["jobs"]["901"]["status"], "waiting_for_phone_reply")
 
+    def test_finished_build_publishes_release_and_closes_issue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_path = root / "state.json"
+            state = {"schema": 1, "jobs": {}}
+            issue = {"number": 903, "author": {"login": "owner"}, "body": bridge.BUILD_BODY}
+            head = "a" * 40
+            calls = []
+            with patch.object(bridge, "build_apk", return_value="APK built and signature verified."), \
+                 patch.object(bridge, "report_code_state"), \
+                 patch.object(bridge, "run_gh", side_effect=lambda args, **kw: calls.append(args) or ""):
+                bridge.process_apk_issue(issue, QUEUE, "owner", state, state_path, root, head)
+            self.assertEqual(calls[0][:2], ["release", "create"])
+            self.assertIn(f"apk-{head[:10]}-903", calls[0])
+            self.assertEqual(calls[1][:3], ["issue", "close", "903"])
+            self.assertIn("Release: apk-", state["jobs"]["903"]["result"])
+
+    def test_release_failure_does_not_fail_the_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_path = root / "state.json"
+            state = {"schema": 1, "jobs": {}}
+            issue = {"number": 904, "author": {"login": "owner"}, "body": bridge.BUILD_BODY}
+
+            def fake_gh(args, **kw):
+                if args[:2] == ["release", "create"]:
+                    raise bridge.BridgeError("no network")
+                return ""
+            with patch.object(bridge, "build_apk", return_value="APK built and signature verified."), \
+                 patch.object(bridge, "report_code_state"), \
+                 patch.object(bridge, "run_gh", side_effect=fake_gh):
+                bridge.process_apk_issue(issue, QUEUE, "owner", state, state_path, root, "b" * 40)
+            self.assertEqual(state["jobs"]["904"]["status"], "complete")
+            self.assertIn("not published", state["jobs"]["904"]["result"])
+
     def test_phone_failed_marker_is_reported_on_the_issue(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
