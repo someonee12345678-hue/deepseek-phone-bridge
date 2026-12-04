@@ -78,6 +78,10 @@ public class MainActivity extends Activity {
     private WatchService.Job pendingFresh;
     private static final long FRESH_CHAT_SETTLE_MS = 2500;
     private static final long FRESH_CHAT_TIMEOUT_MS = 30000;
+    // Bridge #49 (4 Dec): DeepSeek showed the finished answer, but a control matching "stop" never
+    // went away, so the app waited 12 minutes and timed out. If the answer text has not changed for
+    // about 30 seconds, treat it as finished even when such a control is still on the page.
+    private static final int STEADY_ANSWER_TICKS = 25;
     private boolean resumeAfterPageLoad = false;
 
     @Override public void onCreate(Bundle state) {
@@ -491,11 +495,20 @@ public class MainActivity extends Activity {
                 JSONObject state = new JSONObject(json);
                 String answer = state.optString("answer", "").trim();
                 boolean generating = state.optBoolean("generating", true);
-                if (answer.length() > 0 && !state.optString("rendered", "").trim().equals(baseline.trim())) {
+                boolean fresh = answer.length() > 0 && !state.optString("rendered", "").trim().equals(baseline.trim());
+                if (fresh) {
                     if (answer.equals(lastCandidate)) stableTicks++; else { lastCandidate = answer; stableTicks = 0; }
-                    if (!generating && stableTicks >= 5 && (!code || state.optBoolean("completePatch", false))) {
+                    boolean settled = !generating && stableTicks >= 5;
+                    boolean steady = stableTicks >= STEADY_ANSWER_TICKS;
+                    if ((settled || steady) && (!code || state.optBoolean("completePatch", false))) {
                         finishJob(answer);
+                        return;
                     }
+                }
+                if (responseTicks % 25 == 0) {
+                    showStatus("Waiting for " + selectedProvider + "'s reply: "
+                            + (fresh ? answer.length() + " characters, unchanged for " + stableTicks + " checks" : "no new answer on the page yet")
+                            + (generating ? ", a stop control is showing." : "."));
                 }
             } catch (Exception ignored) {}
         });
