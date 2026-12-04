@@ -748,6 +748,13 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     if routed and (sent_path.is_file() or response_path.is_file()):
         report_code_state(repo, number, "sent", f"Sent to {provider}.")
     if not response_path.is_file():
+        # The phone app writes <name>_<hash8>.failed after its automatic retries run out,
+        # so the reason shows up on the issue instead of only on the phone's screen.
+        failed_path = output_dir / response_path.name.replace(".response.txt", ".failed")
+        if failed_path.is_file():
+            reason = failed_path.read_text(encoding="utf-8", errors="replace").strip()[:500]
+            report_code_state(repo, number, "phone-failed",
+                              f"The phone app could not send this request: {reason or 'no reason given'}")
         return
     if code_mode:
         job = state["jobs"][key]

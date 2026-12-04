@@ -50,6 +50,10 @@ public class MainActivity extends Activity {
     private static final long SEND_BUTTON_TIMEOUT_MS = 10000;
     private static final long SUBMIT_VERIFY_POLL_MS = 500;
     private static final long SUBMIT_VERIFY_TIMEOUT_MS = 10000;
+    private static final long FALLBACK_VERIFY_TIMEOUT_MS = 6000;
+    // Held requests retry by themselves: after 1, 3 and 10 minutes. Then they stay held and the
+    // reason is written next to the reply as <name>_<hash8>.failed, so the bridge reports it on GitHub.
+    private static final long[] AUTO_RETRY_DELAYS_MS = {60_000L, 180_000L, 600_000L};
     private static final String PROVIDER_CLAUDE = "Claude";
     private final Handler handler = new Handler();
     private final Set<String> completed = new HashSet<>();
@@ -68,6 +72,7 @@ public class MainActivity extends Activity {
     private int stableTicks = 0;
     private int responseTicks = 0;
     private int userMessagesBeforeSend = 0;
+    private int sendStrategy = 0;
     private boolean resumeAfterPageLoad = false;
 
     @Override public void onCreate(Bundle state) {
@@ -289,7 +294,7 @@ public class MainActivity extends Activity {
         if (currentUrl == null || !currentUrl.startsWith(providerUrl())) {
             showStatus("Open " + selectedProvider + " and sign in before starting a request."); return;
         }
-        busy = true; active = job; stableTicks = 0; responseTicks = 0; lastCandidate = ""; userMessagesBeforeSend = 0;
+        busy = true; active = job; stableTicks = 0; responseTicks = 0; lastCandidate = ""; userMessagesBeforeSend = 0; sendStrategy = 0;
         if (!getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString("state_" + job.hash, "processing").commit()) {
             busy = false;
@@ -323,8 +328,7 @@ public class MainActivity extends Activity {
             if (active != job || !busy) return;
             String result = parseString(value);
             if (result.contains("NO_COMPOSER")) {
-                mark(job.hash, "uncertain"); busy = false; active = null;
-                showStatus("Couldn't identify " + selectedProvider + "'s prompt box. This request was held, not discarded.");
+                holdForRetry(job, "Couldn't identify " + selectedProvider + "'s prompt box.");
             } else {
                 userMessagesBeforeSend = parseUserCount(result);
                 waitForSendButton(job, System.currentTimeMillis() + SEND_BUTTON_TIMEOUT_MS);
@@ -351,15 +355,13 @@ public class MainActivity extends Activity {
             if (active != job || !busy) return;
             String result = parseString(value);
             if (result.contains("NO_COMPOSER")) {
-                mark(job.hash, "uncertain"); busy = false; active = null;
-                showStatus("Couldn't identify " + selectedProvider + "'s prompt box. This request was held, not discarded.");
+                holdForRetry(job, "Couldn't identify " + selectedProvider + "'s prompt box.");
             } else if (result.contains("CLICKED_SEND")) {
                 String desc = result.contains(":") ? result.substring(result.indexOf(':') + 1) : "send control";
                 showStatus("Clicked " + desc + "; checking that " + selectedProvider + " accepted it…");
                 verifySubmission(job, System.currentTimeMillis() + SUBMIT_VERIFY_TIMEOUT_MS);
             } else if (System.currentTimeMillis() >= deadline) {
-                mark(job.hash, "uncertain"); busy = false; active = null;
-                showStatus("Prompt filled, but " + selectedProvider + "'s send button never became enabled. Request held; not sent.");
+                holdForRetry(job, "Prompt filled, but " + selectedProvider + "'s send button never became enabled; not sent.");
             } else {
                 handler.postDelayed(() -> waitForSendButton(job, deadline), SEND_BUTTON_POLL_MS);
             }
@@ -399,8 +401,12 @@ public class MainActivity extends Activity {
                 }
                 showStatus("Request submitted. Waiting for " + selectedProvider + " to finish…");
             } else if (System.currentTimeMillis() >= deadline) {
-                mark(job.hash, "uncertain"); busy = false; active = null;
-                showStatus(selectedProvider + " still has the prompt in its box and no new user message appeared; it was not sent. Request held.");
+                if (sendStrategy < 2) {
+                    sendStrategy++;
+                    trySubmitFallback(job);
+                } else {
+                    holdForRetry(job, selectedProvider + " still has the prompt in its box and no new user message appeared; it was not sent.");
+                }
             } else {
                 handler.postDelayed(() -> verifySubmission(job, deadline), SUBMIT_VERIFY_POLL_MS);
             }
@@ -499,6 +505,67 @@ public class MainActivity extends Activity {
         } catch (Exception e) { holdUncertain("Reply was read, but output write failed: " + e.getMessage()); }
     }
 
+    /**
+     * The click did not submit. Try the Enter key, then a real tap at the send button's centre,
+     * checking after each one. Only after both fail is the request held for an automatic retry.
+     */
+    private void trySubmitFallback(WatchService.Job job) {
+        if (active != job || !busy) return;
+        String script = "(() => {" +
+            "const visible=e=>!!(e&&e.getClientRects().length);" +
+            "const els=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(visible);" +
+            "const e=els[els.length-1]; if(!e) return 'NO_COMPOSER';" +
+            "if(" + sendStrategy + "===1){e.focus();" +
+            "for(const t of ['keydown','keypress','keyup'])e.dispatchEvent(new KeyboardEvent(t,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));" +
+            "return 'ENTER';}" +
+            "const composer=e.getBoundingClientRect();" +
+            "const skip=x=>{const t=((x.getAttribute('aria-label')||'')+' '+(x.title||'')+' '+(x.innerText||'')+' '+(x.getAttribute('data-testid')||'')).toLowerCase();return /attach|upload|file|paperclip|mic|voice|audio|record|deepthink|deep think|search|think|plus/.test(t)||!!x.querySelector('input[type=file]');};" +
+            "const pool=[...document.querySelectorAll('button,[role=button],[tabindex=\"0\"]')].filter(x=>visible(x)&&!skip(x)&&x.getBoundingClientRect().top>=composer.top-4);" +
+            "if(!pool.length) return 'NO_SEND_BUTTON';" +
+            "pool.sort((a,b)=>{const ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();return (rb.right-ra.right)||(rb.bottom-ra.bottom);});" +
+            "const r=pool[0].getBoundingClientRect();const x=r.left+r.width/2,y=r.top+r.height/2;" +
+            "const t=document.elementFromPoint(x,y)||pool[0];" +
+            "const o={bubbles:true,cancelable:true,clientX:x,clientY:y,view:window};" +
+            "t.dispatchEvent(new PointerEvent('pointerdown',o));t.dispatchEvent(new MouseEvent('mousedown',o));" +
+            "t.dispatchEvent(new PointerEvent('pointerup',o));t.dispatchEvent(new MouseEvent('mouseup',o));" +
+            "t.dispatchEvent(new MouseEvent('click',o));return 'POINT_CLICK';})()";
+        web.evaluateJavascript(script, value -> {
+            if (active != job || !busy) return;
+            String result = parseString(value);
+            if (result.contains("NO_COMPOSER")) {
+                holdForRetry(job, "Couldn't identify " + selectedProvider + "'s prompt box.");
+                return;
+            }
+            showStatus("Send not accepted yet; trying " + (sendStrategy == 1 ? "the Enter key" : "a direct tap") + "…");
+            verifySubmission(job, System.currentTimeMillis() + FALLBACK_VERIFY_TIMEOUT_MS);
+        });
+    }
+
+    /** Hold a request that was not sent, and schedule its next automatic attempt. */
+    private void holdForRetry(WatchService.Job job, String reason) {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        int tries = prefs.getInt("retries_" + job.hash, 0);
+        busy = false; active = null;
+        if (tries < AUTO_RETRY_DELAYS_MS.length) {
+            long delay = AUTO_RETRY_DELAYS_MS[tries];
+            prefs.edit().putInt("retries_" + job.hash, tries + 1)
+                    .putLong("retry_at_" + job.hash, System.currentTimeMillis() + delay)
+                    .putString("state_" + job.hash, "retry_wait").apply();
+            showStatus(reason + " Trying again by itself in " + (delay / 60000) + " min (attempt "
+                    + (tries + 2) + " of " + (AUTO_RETRY_DELAYS_MS.length + 1) + ").");
+        } else {
+            mark(job.hash, "uncertain");
+            String base = job.name.replaceFirst("(?i)\\.txt$", "");
+            try {
+                writeAtomically(outputTree, base + "_" + job.hash.substring(0, 8) + ".failed",
+                        "failed after " + (tries + 1) + " attempts: " + reason + "\n");
+            } catch (Exception ignored) {
+                // The status line below still shows the reason on the phone.
+            }
+            showStatus(reason + " Gave up after " + (tries + 1) + " attempts; reported to GitHub. Tap Retry held request(s) to try again.");
+        }
+    }
+
     private void holdUncertain(String message) {
         if (active != null) mark(active.hash, "uncertain");
         busy = false; active = null; showStatus(message + " The input stays in the folder; check the chat and output before retrying.");
@@ -509,8 +576,8 @@ public class MainActivity extends Activity {
     }
 
     private void retryHeld() {
-        if (running || busy || inputTree == null) {
-            showStatus("Pause watching first, then retry held requests."); return;
+        if (inputTree == null) {
+            showStatus("Choose the prompts + replies folder first."); return;
         }
         int count = 0;
         try {
@@ -521,12 +588,15 @@ public class MainActivity extends Activity {
                 if (prompt.trim().isEmpty()) continue;
                 String hash = sha256(d.name + "\n" + prompt);
                 String state = getSharedPreferences(PREFS, MODE_PRIVATE).getString("state_" + hash, "");
-                if ("uncertain".equals(state) || "processing".equals(state)) {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove("state_" + hash).apply();
+                if (busy && active != null && hash.equals(active.hash)) continue;
+                if ("uncertain".equals(state) || "processing".equals(state) || "retry_wait".equals(state)) {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove("state_" + hash)
+                            .remove("retries_" + hash).remove("retry_at_" + hash).apply();
                     count++;
                 }
             }
-            showStatus(count == 0 ? "No held requests found." : "Cleared " + count + " held request(s). Check " + selectedProvider + "/output first to avoid duplicate work, then tap Start.");
+            showStatus(count == 0 ? "No held requests found." : "Cleared " + count + " held request(s)."
+                    + (running ? " They will be sent on the next folder check." : " Tap Start to send them."));
         } catch (Exception e) { showStatus("Could not retry held requests: " + e.getMessage()); }
     }
 
