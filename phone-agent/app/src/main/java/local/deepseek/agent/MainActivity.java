@@ -73,6 +73,11 @@ public class MainActivity extends Activity {
     private int responseTicks = 0;
     private int userMessagesBeforeSend = 0;
     private int sendStrategy = 0;
+    // Each request starts in a brand-new chat, so the reply read back can only be this request's answer
+    // (bridge #46, 4 Dec 2026: an old answer left in the open chat was posted as the reply).
+    private WatchService.Job pendingFresh;
+    private static final long FRESH_CHAT_SETTLE_MS = 2500;
+    private static final long FRESH_CHAT_TIMEOUT_MS = 30000;
     private boolean resumeAfterPageLoad = false;
 
     @Override public void onCreate(Bundle state) {
@@ -146,6 +151,12 @@ public class MainActivity extends Activity {
             @Override public void onPageFinished(WebView view, String url) {
                 if (view != web || destroyed) return;
                 pageReady = url.startsWith(providerUrl());
+                if (pendingFresh != null && pageReady) {
+                    WatchService.Job fresh = pendingFresh;
+                    pendingFresh = null;
+                    handler.postDelayed(() -> startInFreshChat(fresh), FRESH_CHAT_SETTLE_MS);
+                    return;
+                }
                 showStatus(selectedProvider + " page loaded. Sign in here if needed.");
                 if (resumeAfterPageLoad) {
                     resumeAfterPageLoad = false;
@@ -172,6 +183,10 @@ public class MainActivity extends Activity {
             }
         });
         root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
+    }
+
+    private String newChatUrl() {
+        return PROVIDER_CLAUDE.equals(selectedProvider) ? "https://claude.ai/new" : "https://chat.deepseek.com/";
     }
 
     private String providerUrl() {
@@ -303,6 +318,21 @@ public class MainActivity extends Activity {
             showStatus("Could not save request state. Nothing was sent.");
             return;
         }
+        handler.removeCallbacks(replyTick);
+        showStatus("Opening a new " + selectedProvider + " chat for " + job.name + "…");
+        pendingFresh = job;
+        pageReady = false;
+        web.loadUrl(newChatUrl());
+        handler.postDelayed(() -> {
+            if (pendingFresh == job && active == job && busy) {
+                pendingFresh = null;
+                holdForRetry(job, "The new " + selectedProvider + " chat didn't open.");
+            }
+        }, FRESH_CHAT_TIMEOUT_MS);
+    }
+
+    private void startInFreshChat(WatchService.Job job) {
+        if (active != job || !busy || web == null) return;
         handler.removeCallbacks(replyTick);
         handler.postDelayed(replyTick, 1200);
         showStatus("Sending: " + job.name);
