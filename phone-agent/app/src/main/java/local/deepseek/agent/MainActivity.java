@@ -277,9 +277,12 @@ public class MainActivity extends Activity {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("watching", true).apply();
         runButton.setText("Pause watching");
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        showStatus(restored
-                ? "Watcher restored. If a request was interrupted, check the chat before retrying it."
-                : "Watching for .txt prompts. Keep " + selectedProvider + " signed in. Android will show a watcher notification.");
+        int recovered = recoverInterrupted();
+        String again = recovered == 0 ? "" : " " + recovered + " interrupted request(s) will be sent again, each in a new chat.";
+        showStatus((restored
+                ? "Watcher restored."
+                : "Watching for .txt prompts. Keep " + selectedProvider + " signed in. Android will show a watcher notification.")
+                + again);
 
     }
 
@@ -484,8 +487,9 @@ public class MainActivity extends Activity {
         if (job == null) return;
         boolean code = isCodeJob(job);
         if (responseTicks > 600) {
-            holdUncertain(code ? "Incomplete reply: timed out waiting for a complete diff."
-                               : "Timed out waiting for a finished reply.");
+            // Every request runs in its own new chat, so sending it again is safe: retry by itself.
+            holdForRetry(job, code ? "Incomplete reply: timed out waiting for a complete diff."
+                                   : "Timed out waiting for a finished reply.");
             return;
         }
         web.evaluateJavascript(readStateScript(code), value -> {
@@ -607,6 +611,28 @@ public class MainActivity extends Activity {
             }
             showStatus(reason + " Gave up after " + (tries + 1) + " attempts; reported to GitHub. Tap Retry held request(s) to try again.");
         }
+    }
+
+    /**
+     * A request left "processing" was cut off (the app was closed, updated or killed mid-request;
+     * bridge #52, 4 Dec). Each request now runs in its own new chat, so sending it again is safe:
+     * queue it for an immediate automatic retry instead of holding it for a person.
+     */
+    private int recoverInterrupted() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        SharedPreferences.Editor edit = prefs.edit();
+        int count = 0;
+        long now = System.currentTimeMillis();
+        for (java.util.Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+            String key = entry.getKey();
+            if (!key.startsWith("state_") || !"processing".equals(entry.getValue())) continue;
+            String hash = key.substring("state_".length());
+            if (busy && active != null && hash.equals(active.hash)) continue;
+            edit.putString(key, "retry_wait").putLong("retry_at_" + hash, now);
+            count++;
+        }
+        if (count > 0) edit.apply();
+        return count;
     }
 
     private void holdUncertain(String message) {
