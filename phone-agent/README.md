@@ -8,7 +8,8 @@ This is an Android app project, not the old Termux/ADB script. It embeds Android
 - A prompt is considered complete only after a reply is detected and an output file is written.
 - Output is written to a temporary file first, then renamed where the selected storage provider supports it.
 - The output name includes a short prompt fingerprint. If the app closes after writing the output but before recording completion, it finds that output on the next scan and does not submit the same prompt again.
-- If the app loses track of a request, it holds that request for review instead of silently submitting it again. The original prompt remains in the input folder.
+- If the app loses track of a request, it sends it again by itself in a new chat (0.5.0), so an old answer can't be mixed in. The original prompt remains in the input folder.
+- The bar at the top shows red / amber / green from the worker's `bridge-status.json` heartbeat and this app's own request states (0.5.0).
 - Keep this app open in the foreground while watching. The screen stays awake only while watching. Android may pause or stop apps running in the background.
 - DeepSeek's page structure can change. If the app cannot identify the composer or a finished assistant reply, it holds the input instead of claiming success. The page selectors in `MainActivity.java` are best-effort and have not been verified against a live DeepSeek session.
 - The app uses a separate WebView data store; it does not reuse a DeepSeek login from Chrome or the DeepSeek app. Sign in inside this app. If DeepSeek refuses embedded WebViews or requires a browser-only feature, this route will need a different browser integration.

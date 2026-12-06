@@ -54,11 +54,21 @@ public class MainActivity extends Activity {
     // Held requests retry by themselves: after 1, 3 and 10 minutes. Then they stay held and the
     // reason is written next to the reply as <name>_<hash8>.failed, so the bridge reports it on GitHub.
     private static final long[] AUTO_RETRY_DELAYS_MS = {60_000L, 180_000L, 600_000L};
+    // After the quick retries, keep trying by itself every 30 minutes for about a day (no taps needed);
+    // the first time, the failure is also reported to GitHub through a .failed file.
+    private static final long SLOW_RETRY_MS = 30 * 60_000L;
+    private static final int SLOW_RETRY_LIMIT = 48;
     private static final String PROVIDER_CLAUDE = "Claude";
     private final Handler handler = new Handler();
     private final Set<String> completed = new HashSet<>();
     private WebView web;
     private TextView status;
+    // Red / amber / green bar at the top: is the Termux worker alive, can it reach GitHub, is anything stuck?
+    private TextView health;
+    private final Handler healthHandler = new Handler();
+    private final java.util.concurrent.ExecutorService healthExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private static final long HEALTH_REFRESH_MS = 5000;
     private Button runButton;
     private Button providerButton;
     private String selectedProvider = PROVIDER_DEEPSEEK;
@@ -98,6 +108,7 @@ public class MainActivity extends Activity {
         resumeAfterPageLoad = prefs.getBoolean("watching", false) && inputTree != null;
         WatchService.attach(this);
         buildUi();
+        healthHandler.post(healthTick);
         web.loadUrl(providerUrl());
         showStatus(resumeAfterPageLoad
                 ? "Restoring the saved watcher state…"
@@ -127,11 +138,18 @@ public class MainActivity extends Activity {
         runButton = new Button(this); runButton.setText("Start watching");
         runButton.setOnClickListener(v -> toggleRun());
         status = new TextView(this); status.setPadding(12, 8, 12, 8); status.setTextSize(14);
+        health = new TextView(this);
+        health.setPadding(24, 16, 24, 16);
+        health.setTextSize(15);
+        health.setTextColor(0xFFFFFFFF);
+        health.setBackgroundColor(0xFF616161);
+        health.setText("Checking the bridge…");
         Button reopen = new Button(this);
         reopen.setText("Allow automatic reopening");
         reopen.setOnClickListener(v -> startActivity(new Intent(
                 android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:" + getPackageName()))));
+        controls.addView(health);
         controls.addView(reopen);
         controls.addView(providerButton); controls.addView(folder); controls.addView(runButton); controls.addView(retry); controls.addView(status);
         ScrollView scroller = new ScrollView(this); scroller.addView(controls);
@@ -182,7 +200,7 @@ public class MainActivity extends Activity {
                     installWebView(root);
                     web.loadUrl(providerUrl());
                 }, 1000);
-                showStatus("Reopening chatbot. Any interrupted request is held for review.");
+                showStatus("Reopening chatbot. Any interrupted request is sent again, in a new chat.");
                 return true;
             }
         });
@@ -295,7 +313,7 @@ public class MainActivity extends Activity {
         stopService(new Intent(this, WatchService.class));
         runButton.setText("Start watching");
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        showStatus("Paused. Any active request is held; check the chat before retrying.");
+        showStatus("Paused. Any request that was running is sent again, in a new chat, when watching restarts.");
     }
 
     boolean canAcceptJob() { return running && pageReady && !busy; }
@@ -600,23 +618,31 @@ public class MainActivity extends Activity {
                     .putString("state_" + job.hash, "retry_wait").apply();
             showStatus(reason + " Trying again by itself in " + (delay / 60000) + " min (attempt "
                     + (tries + 2) + " of " + (AUTO_RETRY_DELAYS_MS.length + 1) + ").");
+        } else if (tries < AUTO_RETRY_DELAYS_MS.length + SLOW_RETRY_LIMIT) {
+            if (tries == AUTO_RETRY_DELAYS_MS.length) {
+                String base = job.name.replaceFirst("(?i)\\.txt$", "");
+                try {
+                    writeAtomically(outputTree, base + "_" + job.hash.substring(0, 8) + ".failed",
+                            "failed after " + (tries + 1) + " attempts: " + reason + "\n");
+                } catch (Exception ignored) {
+                    // The health bar and status line still show the problem on the phone.
+                }
+            }
+            prefs.edit().putInt("retries_" + job.hash, tries + 1)
+                    .putLong("retry_at_" + job.hash, System.currentTimeMillis() + SLOW_RETRY_MS)
+                    .putString("state_" + job.hash, "retry_wait").apply();
+            showStatus(reason + " Reported to GitHub; still trying by itself every 30 min.");
         } else {
             mark(job.hash, "uncertain");
-            String base = job.name.replaceFirst("(?i)\\.txt$", "");
-            try {
-                writeAtomically(outputTree, base + "_" + job.hash.substring(0, 8) + ".failed",
-                        "failed after " + (tries + 1) + " attempts: " + reason + "\n");
-            } catch (Exception ignored) {
-                // The status line below still shows the reason on the phone.
-            }
-            showStatus(reason + " Gave up after " + (tries + 1) + " attempts; reported to GitHub. Tap Retry held request(s) to try again.");
+            showStatus(reason + " Gave up after about a day of automatic retries.");
         }
     }
 
     /**
      * A request left "processing" was cut off (the app was closed, updated or killed mid-request;
      * bridge #52, 4 Dec). Each request now runs in its own new chat, so sending it again is safe:
-     * queue it for an immediate automatic retry instead of holding it for a person.
+     * queue it for an immediate automatic retry instead of holding it for a person. Requests an older
+     * version left "uncertain" are queued the same way (5 Dec: Micah wants no taps).
      */
     private int recoverInterrupted() {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -625,7 +651,8 @@ public class MainActivity extends Activity {
         long now = System.currentTimeMillis();
         for (java.util.Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
             String key = entry.getKey();
-            if (!key.startsWith("state_") || !"processing".equals(entry.getValue())) continue;
+            Object value = entry.getValue();
+            if (!key.startsWith("state_") || !("processing".equals(value) || "uncertain".equals(value))) continue;
             String hash = key.substring("state_".length());
             if (busy && active != null && hash.equals(active.hash)) continue;
             edit.putString(key, "retry_wait").putLong("retry_at_" + hash, now);
@@ -636,8 +663,8 @@ public class MainActivity extends Activity {
     }
 
     private void holdUncertain(String message) {
-        if (active != null) mark(active.hash, "uncertain");
-        busy = false; active = null; showStatus(message + " The input stays in the folder; check the chat and output before retrying.");
+        if (active != null) { holdForRetry(active, message); return; }
+        busy = false; showStatus(message);
     }
 
     private void mark(String hash, String state) {
@@ -731,8 +758,41 @@ public class MainActivity extends Activity {
 
     private void showStatus(String text) { if (status != null) status.setText(text); }
 
+    private final Runnable healthTick = new Runnable() {
+        @Override public void run() {
+            if (destroyed) return;
+            SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+            String tree = prefs.getString("shared_tree", null);
+            try {
+                healthExecutor.execute(() -> {
+                    BridgeHealth.Result result = HealthReader.read(getContentResolver(), tree, prefs,
+                            System.currentTimeMillis());
+                    healthHandler.post(() -> showHealth(result));
+                });
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                return;
+            }
+            healthHandler.postDelayed(this, HEALTH_REFRESH_MS);
+        }
+    };
+
+    private void showHealth(BridgeHealth.Result result) {
+        if (health == null || destroyed) return;
+        health.setText(result.text());
+        health.setBackgroundColor(result.level == BridgeHealth.RED ? 0xFFB71C1C
+                : result.level == BridgeHealth.AMBER ? 0xFFE65100 : 0xFF1B5E20);
+    }
+
+    /** Queue an interrupted request to be sent again at once, in a new chat (no tap needed). */
+    private void requeueNow(String hash) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString("state_" + hash, "retry_wait")
+                .putLong("retry_at_" + hash, System.currentTimeMillis()).apply();
+    }
+
     private void holdActive() {
-        if (active != null && busy) mark(active.hash, "uncertain");
+        // Each request runs in its own new chat, so an interrupted one is safe to send again.
+        if (active != null && busy) requeueNow(active.hash);
         busy = false;
         active = null;
         handler.removeCallbacks(replyTick);
@@ -744,6 +804,8 @@ public class MainActivity extends Activity {
         WatchService.detach(this);
         holdActive();
         handler.removeCallbacksAndMessages(null);
+        healthHandler.removeCallbacksAndMessages(null);
+        healthExecutor.shutdownNow();
         running = false;
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (web != null) { web.stopLoading(); web.destroy(); }
