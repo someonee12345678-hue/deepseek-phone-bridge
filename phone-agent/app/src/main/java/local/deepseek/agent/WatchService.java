@@ -100,6 +100,12 @@ public final class WatchService extends Service {
             }
             state().edit().putBoolean("service_running", true).commit();
             started = true;
+            // Started by itself (phone restart or app update) with no screen open: queue any request
+            // that was cut off, so it is sent again without anyone opening the app (5 Dec 2026).
+            if (activity.get() == null) {
+                int requeued = requeueInterrupted(state(), System.currentTimeMillis());
+                if (requeued > 0) recordStop(this, requeued + " interrupted request(s) queued to send again");
+            }
         }
         if (!scanScheduled) {
             scanScheduled = true;
@@ -219,6 +225,22 @@ public final class WatchService extends Service {
                 }
             }, Settings.canDrawOverlays(WatchService.this) ? 3000 : 0);
         }
+    }
+
+    /** Turn requests left "processing" or "uncertain" into retries due now. Returns how many. */
+    static int requeueInterrupted(SharedPreferences prefs, long now) {
+        SharedPreferences.Editor edit = prefs.edit();
+        int count = 0;
+        for (java.util.Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+            Object value = entry.getValue();
+            if (!entry.getKey().startsWith("state_")
+                    || !("processing".equals(value) || "uncertain".equals(value))) continue;
+            String hash = entry.getKey().substring("state_".length());
+            edit.putString(entry.getKey(), "retry_wait").putLong("retry_at_" + hash, now);
+            count++;
+        }
+        if (count > 0) edit.commit();
+        return count;
     }
 
     /** New prompts, and held prompts whose automatic retry time has come, may be sent. */
