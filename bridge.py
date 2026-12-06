@@ -45,6 +45,11 @@ POLL_BACKOFF_MAX_SECONDS = 300
 # Heartbeat for the Folder Agent's red / amber / green bar (5 Dec 2026). Written into the shared
 # folder after every GitHub check. It is not a .txt file, so the app never takes it as a prompt.
 STATUS_FILE = "bridge-status.json"
+# In-app updates (6 Dec 2026): after each APK build, a copy plus this note goes into the shared folder,
+# so the Folder Agent can show an "Install update" button. Neither name ends in .txt, so the app
+# never takes them as prompts.
+UPDATE_INFO = "folder-agent-update.json"
+UPDATE_PREFIX = "folder-agent-update-"
 _ADDRESS_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b|\[[0-9A-Fa-f:]+\](?::\d+)?")
 
 
@@ -859,7 +864,7 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     else:
         comment_and_close(repo, number, prompt, input_name, response_path, state, state_path)
 
-def process_apk_issue(issue, repo, owner, state, state_path, source, approved_head):
+def process_apk_issue(issue, repo, owner, state, state_path, source, approved_head, update_folder=None):
     number = issue.get("number")
     if type(number) is not int or number < 1:
         return
@@ -891,6 +896,9 @@ def process_apk_issue(issue, repo, owner, state, state_path, source, approved_he
         result = f"APK build failed: {detail} Local log, if created: apk-build-{number}.log."
     if status == "complete":
         result += publish_apk_release(repo, number, approved_head)
+        if update_folder is not None:
+            apk = Path.home() / "storage/downloads" / f"ChatbotFolderAgent-{approved_head[:10]}-issue-{number}.apk"
+            result += stage_update(update_folder, apk, number, approved_head, source)
     state["jobs"][key].update(status=status, result=result)
     atomic_json(state_path, state)
     report_code_state(repo, number, "apk-result", result)
@@ -900,6 +908,45 @@ def process_apk_issue(issue, repo, owner, state, state_path, source, approved_he
             run_gh(["issue", "close", str(number), "--repo", repo, "--reason", "completed"])
         except (BridgeError, OSError, subprocess.SubprocessError):
             print(f"Issue #{number}: build finished but the issue could not be closed.")
+
+
+def gradle_version(source: Path, approved_head: str) -> tuple[int, str]:
+    """versionCode and versionName of the app at the approved revision."""
+    text = subprocess.run(["git", "-C", str(source), "show", f"{approved_head}:phone-agent/app/build.gradle"],
+                          capture_output=True, text=True, check=True, timeout=30).stdout
+    code = re.search(r"versionCode\s+(\d+)", text)
+    name = re.search(r"versionName\s+['\"]([^'\"]+)['\"]", text)
+    if not code or not name:
+        raise ValueError("versionCode/versionName not found in build.gradle")
+    return int(code.group(1)), name.group(1)
+
+
+def stage_update(folder: Path, apk: Path, number: int, approved_head: str, source: Path) -> str:
+    """Put the built APK and a small note in the shared folder for the app's Install update button.
+
+    Returns a line for the build result. A failure here never fails the build.
+    """
+    try:
+        code, name = gradle_version(source, approved_head)
+        digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+        target = f"{UPDATE_PREFIX}{approved_head[:10]}-{number}.apk"
+        fd, staging = tempfile.mkstemp(prefix=".bridge-update-", dir=folder)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(apk.read_bytes())
+            os.replace(staging, folder / target)
+        except BaseException:
+            Path(staging).unlink(missing_ok=True)
+            raise
+        for old in folder.glob(f"{UPDATE_PREFIX}*.apk"):
+            if old.name != target:
+                old.unlink(missing_ok=True)
+        atomic_json(folder / UPDATE_INFO, {"schema": 1, "version_code": code, "version_name": name,
+                                           "file": target, "sha256": digest,
+                                           "built_from": approved_head[:10], "build": number})
+        return f"\nIn-app update: version {name} ({code}) is ready; the Folder Agent shows an Install update button."
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return f"\nIn-app update: not staged ({public_error(exc)})."
 
 
 def publish_apk_release(repo: str, number: int, approved_head: str) -> str:
@@ -980,7 +1027,8 @@ def main() -> int:
                 for issue in sorted(issues, key=lambda x: x.get("number", 0)):
                     try:
                         if (issue.get("title") or "").strip() == BUILD_TITLE:
-                            process_apk_issue(issue, args.repo, args.owner, state, args.state, source, approved_head)
+                            process_apk_issue(issue, args.repo, args.owner, state, args.state, source, approved_head,
+                                              update_folder=args.input)
                             continue
                         process_issue(issue, args.repo, args.owner, args.input, args.output,
                                       args.code_repo, state, args.state, args.checkouts.expanduser())

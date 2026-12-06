@@ -83,6 +83,54 @@ final class HealthReader {
         }
     }
 
+    /** A newer Folder Agent build the worker left in the shared folder (6 Dec 2026). */
+    static final class Update {
+        final long versionCode;
+        final String versionName;
+        final Uri apk;
+        final String sha256;
+
+        Update(long versionCode, String versionName, Uri apk, String sha256) {
+            this.versionCode = versionCode;
+            this.versionName = versionName;
+            this.apk = apk;
+            this.sha256 = sha256;
+        }
+    }
+
+    static final String UPDATE_INFO = "folder-agent-update.json";
+
+    /** The staged update, or null if there is none or it can't be read. */
+    static Update readUpdate(ContentResolver resolver, String tree) {
+        if (tree == null) return null;
+        try {
+            Map<String, Uri> files = list(resolver, Uri.parse(tree));
+            Uri note = files.get(UPDATE_INFO);
+            if (note == null) return null;
+            JSONObject json = new JSONObject(readText(resolver, note));
+            Uri apk = files.get(json.optString("file", ""));
+            if (apk == null) return null;
+            return new Update(json.optLong("version_code", 0), json.optString("version_name", "?"),
+                    apk, json.optString("sha256", ""));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** SHA-256 of a file's bytes, hex. */
+    static String fileSha256(ContentResolver resolver, Uri uri) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = resolver.openInputStream(uri)) {
+            if (in == null) throw new IllegalStateException("cannot open update file");
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) digest.update(buf, 0, n);
+        }
+        StringBuilder b = new StringBuilder();
+        for (byte x : digest.digest()) b.append(String.format(Locale.ROOT, "%02x", x));
+        return b.toString();
+    }
+
     private static long millis(JSONObject json, String key) {
         double seconds = json.optDouble(key, 0);
         return Double.isNaN(seconds) || seconds <= 0 ? 0 : (long) (seconds * 1000);
