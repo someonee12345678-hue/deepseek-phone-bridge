@@ -74,6 +74,9 @@ public class MainActivity extends Activity {
     private TextView status;
     // Red / amber / green bar at the top: is the Termux worker alive, can it reach GitHub, is anything stuck?
     private TextView health;
+    // "Install update" button (6 Dec 2026): shown when the worker has left a newer build in the shared folder.
+    private Button updateButton;
+    private HealthReader.Update pendingUpdate;
     private final Handler healthHandler = new Handler();
     private final java.util.concurrent.ExecutorService healthExecutor =
             java.util.concurrent.Executors.newSingleThreadExecutor();
@@ -159,12 +162,16 @@ public class MainActivity extends Activity {
         health.setTextColor(0xFFFFFFFF);
         health.setBackgroundColor(0xFF616161);
         health.setText("Checking the bridge…");
+        updateButton = new Button(this);
+        updateButton.setVisibility(android.view.View.GONE);
+        updateButton.setOnClickListener(v -> installUpdate());
         Button reopen = new Button(this);
         reopen.setText("Allow automatic reopening");
         reopen.setOnClickListener(v -> startActivity(new Intent(
                 android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:" + getPackageName()))));
         controls.addView(health);
+        controls.addView(updateButton);
         controls.addView(reopen);
         controls.addView(providerButton); controls.addView(folder); controls.addView(runButton); controls.addView(retry); controls.addView(status);
         ScrollView scroller = new ScrollView(this); scroller.addView(controls);
@@ -792,7 +799,8 @@ public class MainActivity extends Activity {
                 healthExecutor.execute(() -> {
                     BridgeHealth.Result result = HealthReader.read(getContentResolver(), tree, prefs,
                             System.currentTimeMillis());
-                    healthHandler.post(() -> showHealth(result));
+                    HealthReader.Update update = HealthReader.readUpdate(getContentResolver(), tree);
+                    healthHandler.post(() -> { showHealth(result); showUpdate(update); });
                 });
             } catch (java.util.concurrent.RejectedExecutionException ignored) {
                 return;
@@ -845,6 +853,61 @@ public class MainActivity extends Activity {
         return selectedProvider + " page not loaded for " + BridgeHealth.ago(now - pageNotReadySince)
                 + "; reloading by itself (try " + pageRetries + ")"
                 + (lastPageError.isEmpty() ? "" : ". Last error: " + lastPageError) + ".";
+    }
+
+    private long installedVersionCode() {
+        try {
+            android.content.pm.PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return android.os.Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
+        } catch (Exception e) {
+            return Long.MAX_VALUE;
+        }
+    }
+
+    private void showUpdate(HealthReader.Update update) {
+        if (updateButton == null || destroyed) return;
+        if (update != null && update.versionCode > installedVersionCode()) {
+            pendingUpdate = update;
+            updateButton.setText("Install update " + update.versionName);
+            updateButton.setVisibility(android.view.View.VISIBLE);
+        } else {
+            pendingUpdate = null;
+            updateButton.setVisibility(android.view.View.GONE);
+        }
+    }
+
+    /** Check the staged APK against its SHA-256, then hand it to Android's installer. */
+    private void installUpdate() {
+        HealthReader.Update update = pendingUpdate;
+        if (update == null) return;
+        if (android.os.Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            showStatus("Allow \"Install unknown apps\" for Folder Agent, then go back and tap Install update again.");
+            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + getPackageName())));
+            return;
+        }
+        showStatus("Checking the update file…");
+        healthExecutor.execute(() -> {
+            String actual;
+            try {
+                actual = HealthReader.fileSha256(getContentResolver(), update.apk);
+            } catch (Exception e) {
+                actual = "";
+            }
+            boolean ok = !update.sha256.isEmpty() && update.sha256.equalsIgnoreCase(actual);
+            healthHandler.post(() -> {
+                if (destroyed) return;
+                if (!ok) {
+                    WatchService.recordStop(this, "Update " + update.versionName + " failed its SHA-256 check; not installed");
+                    showStatus("The update file failed its check, so it was not installed. A new build will replace it.");
+                    return;
+                }
+                WatchService.recordStop(this, "Opening installer for update " + update.versionName);
+                startActivity(new Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(update.apk, "application/vnd.android.package-archive")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK));
+            });
+        });
     }
 
     /** Queue an interrupted request to be sent again at once, in a new chat (no tap needed). */
