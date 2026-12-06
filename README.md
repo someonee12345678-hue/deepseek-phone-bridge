@@ -82,7 +82,12 @@ If validation, commit, push, or PR creation fails, the issue stays open and the 
 - Issue text is passed as plain text to the selected chat site; it is not executed.
 - If the app is paused, prompts wait in the shared folder. The bridge does not open the app or tap controls.
 - The app-side foreground service improves survival while it is backgrounded. If Android kills the app process, tap its watcher notification to reopen the WebView; saved watching state resumes after the provider page loads. Force-stop or reboot still requires opening the app again. This is best-effort UI automation, not a guaranteed 24/7 service.
-- If submission or answer detection is uncertain, inspect the chat and response file before retrying to avoid duplicate work.
+- **Health bar (0.5.0).** The worker writes `bridge-status.json` into the shared folder after every GitHub check (every 20 s; up to 5 min when GitHub fails). The app turns that into a bar at the top of its screen and into its watcher notification:
+  - 🔴 red when the worker can't reach GitHub (2 failed checks in a row), has written no heartbeat for 7 minutes, the app is paused, or a request is stuck; a separate alert pops up once each time it turns red;
+  - 🟠 amber for a single failed check, a held request waiting for its automatic retry, or a request not started after 2 minutes;
+  - 🟢 green otherwise.
+- **No taps needed (0.5.0).** An interrupted request (app closed, updated or crashed) is sent again by itself in a new chat. After the 1/3/10-minute retries it is reported to GitHub once, then retried every 30 minutes for about a day. Watching resumes by itself after a phone restart or an app update if it was on before.
+- Every line in `~/bridge.log` starts with the local time.
 - The response file ends in `.response.txt`; the phone app skips it when scanning for new prompts.
 - ChatGPT or Claude can create/read issue requests through their GitHub integrations, but neither has direct access to the phone's Termux process. Termux is the local transport.
 

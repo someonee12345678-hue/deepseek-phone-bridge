@@ -42,6 +42,10 @@ MAX_FILES_BYTES = 48_000
 MAX_FILES = 32
 POLL_SECONDS_DEFAULT = 20
 POLL_BACKOFF_MAX_SECONDS = 300
+# Heartbeat for the Folder Agent's red / amber / green bar (5 Dec 2026). Written into the shared
+# folder after every GitHub check. It is not a .txt file, so the app never takes it as a prompt.
+STATUS_FILE = "bridge-status.json"
+_ADDRESS_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b|\[[0-9A-Fa-f:]+\](?::\d+)?")
 
 
 class BridgeError(RuntimeError):
@@ -137,6 +141,42 @@ def atomic_json(path: Path, data: dict[str, Any]) -> None:
             os.unlink(temp_name)
         except FileNotFoundError:
             pass
+
+
+def stamp() -> str:
+    """Local time for log lines, so ~/bridge.log shows when each line happened."""
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def public_error(exc: BaseException | str) -> str:
+    """One short line for the phone's health bar: no IP addresses, no long URLs."""
+    text = " ".join(str(exc).split())
+    text = re.sub(r'(?:Get|Post|Patch) "https?://[^"]*": ', "", text)
+    text = _ADDRESS_RE.sub("[address]", text)
+    return text[:160]
+
+
+def waiting_jobs(state: dict[str, Any], open_numbers: set[int]) -> list[dict[str, Any]]:
+    """Requests placed in the folder whose issue is still open and has no reply yet."""
+    jobs = []
+    for key, job in state.get("jobs", {}).items():
+        if not key.isdigit() or int(key) not in open_numbers or not isinstance(job, dict):
+            continue
+        if job.get("status") != "waiting_for_phone_reply" or not job.get("input"):
+            continue
+        jobs.append({"issue": int(key), "input": job["input"], "placed_at": job.get("placed_at", 0)})
+    return sorted(jobs, key=lambda item: item["issue"])
+
+
+def write_status(folder: Path, health: dict[str, Any], state: dict[str, Any],
+                 open_numbers: set[int], now: float | None = None) -> None:
+    """Write the heartbeat the phone app reads. Never raises: a full or missing folder must not stop the bridge."""
+    data = {"schema": 1, **health, "updated_at": round(time.time() if now is None else now, 1),
+            "jobs": waiting_jobs(state, open_numbers)}
+    try:
+        atomic_json(folder / STATUS_FILE, data)
+    except OSError as exc:
+        print(f"{stamp()} Status warning: could not write {STATUS_FILE}: {public_error(exc)}", file=sys.stderr)
 
 
 def read_state(path: Path) -> dict[str, Any]:
@@ -735,6 +775,7 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     state["jobs"][key] = {
         "status": "waiting_for_phone_reply",
         "input": input_name,
+        "placed_at": current.get("placed_at") or round(time.time(), 1),
         "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
         "output": response_path.name,
         **({"apply_attempt": current["apply_attempt"]}
@@ -926,10 +967,17 @@ def main() -> int:
             raise BridgeError("Another poller is using this state file.") from exc
         state = read_state(args.state)
         failure_streak = 0
+        open_numbers: set[int] = set()
+        health = {"pid": os.getpid(), "started_at": round(time.time(), 1),
+                  "commit": (approved_head or "")[:10], "poll_seconds": args.poll,
+                  "last_ok_at": 0, "failure_streak": 0, "last_error": ""}
+        print(f"{stamp()} Bridge started; heartbeat goes to {args.input / STATUS_FILE}.")
         while True:
             delay = args.poll
             try:
-                for issue in sorted(list_issues(args.repo), key=lambda x: x.get("number", 0)):
+                issues = list_issues(args.repo)
+                open_numbers = {i["number"] for i in issues if isinstance(i.get("number"), int)}
+                for issue in sorted(issues, key=lambda x: x.get("number", 0)):
                     try:
                         if (issue.get("title") or "").strip() == BUILD_TITLE:
                             process_apk_issue(issue, args.repo, args.owner, state, args.state, source, approved_head)
@@ -937,12 +985,17 @@ def main() -> int:
                         process_issue(issue, args.repo, args.owner, args.input, args.output,
                                       args.code_repo, state, args.state, args.checkouts.expanduser())
                     except (BridgeError, OSError, subprocess.SubprocessError) as exc:
-                        print(f"Issue #{issue.get('number', '?')} warning: {exc}", file=sys.stderr)
+                        print(f"{stamp()} Issue #{issue.get('number', '?')} warning: {exc}", file=sys.stderr)
+                if failure_streak:
+                    print(f"{stamp()} GitHub reachable again after {failure_streak} failed checks.")
                 failure_streak = 0
+                health.update(last_ok_at=round(time.time(), 1), failure_streak=0, last_error="")
             except (BridgeError, OSError, subprocess.SubprocessError) as exc:
                 failure_streak += 1
                 delay = poll_retry_delay(args.poll, failure_streak)
-                print(f"Poll warning: {exc}; retrying in {delay} seconds.", file=sys.stderr)
+                health.update(failure_streak=failure_streak, last_error=public_error(exc))
+                print(f"{stamp()} Poll warning: {exc}; retrying in {delay} seconds.", file=sys.stderr)
+            write_status(args.input, health, state, open_numbers)
             if args.once:
                 return 0
             time.sleep(delay)

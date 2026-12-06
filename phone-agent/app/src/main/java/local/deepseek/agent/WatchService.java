@@ -35,6 +35,13 @@ public final class WatchService extends Service {
 
     private static final String PROMPT_CHANNEL = "folder_prompt_ready";
     private static final int PROMPT_ID = 4102;
+    // Bridge health (5 Dec 2026): the watcher notification shows red / amber / green, and a
+    // separate alert pops up once each time the bridge turns red, so a dead bridge never looks fine.
+    private static final String PROBLEM_CHANNEL = "bridge_problem";
+    private static final int PROBLEM_ID = 4103;
+    private static final long HEALTH_CHECK_MS = 15_000L;
+    private int lastHealthLevel = -1;
+    private String lastHealthText = "";
     private static WeakReference<MainActivity> activity = new WeakReference<>(null);
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final java.util.concurrent.ExecutorService scanner =
@@ -78,7 +85,7 @@ public final class WatchService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         createNotificationChannel();
-        startForeground(NOTIFICATION_ID, buildNotification());
+        startForeground(NOTIFICATION_ID, buildNotification(null));
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -97,6 +104,7 @@ public final class WatchService extends Service {
         if (!scanScheduled) {
             scanScheduled = true;
             handler.post(scan);
+            handler.post(healthCheck);
         }
         return START_STICKY;
     }
@@ -134,6 +142,48 @@ public final class WatchService extends Service {
             });
         }
     };
+
+    private final Runnable healthCheck = new Runnable() {
+        @Override public void run() {
+            String folder = state().getString("shared_tree", null);
+            try {
+                scanner.execute(() -> {
+                    BridgeHealth.Result result = HealthReader.read(getContentResolver(), folder, state(),
+                            System.currentTimeMillis());
+                    handler.post(() -> showHealth(result));
+                });
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                return;
+            }
+            handler.postDelayed(this, HEALTH_CHECK_MS);
+        }
+    };
+
+    private void showHealth(BridgeHealth.Result result) {
+        if (scanner.isShutdown()) return;
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager == null) return;
+        String text = result.text();
+        if (!text.equals(lastHealthText)) {
+            lastHealthText = text;
+            manager.notify(NOTIFICATION_ID, buildNotification(result));
+        }
+        if (result.level == BridgeHealth.RED && lastHealthLevel != BridgeHealth.RED) {
+            recordStop(this, "Health turned red: " + result.headline);
+            manager.notify(PROBLEM_ID, new Notification.Builder(this, PROBLEM_CHANNEL)
+                    .setSmallIcon(android.R.drawable.stat_notify_error)
+                    .setContentTitle(result.headline)
+                    .setContentText(result.lines.isEmpty() ? "" : result.lines.get(0))
+                    .setStyle(new Notification.BigTextStyle().bigText(text))
+                    .setColor(0xFFB71C1C)
+                    .setContentIntent(openPendingIntent())
+                    .setAutoCancel(true).build());
+        } else if (result.level != BridgeHealth.RED && lastHealthLevel == BridgeHealth.RED) {
+            recordStop(this, "Health recovered: " + result.headline);
+            manager.cancel(PROBLEM_ID);
+        }
+        lastHealthLevel = result.level;
+    }
 
     private void dispatch(Job job) {
         MainActivity current = activity.get();
@@ -261,6 +311,8 @@ public final class WatchService extends Service {
                 manager.createNotificationChannel(channel);
                 manager.createNotificationChannel(new NotificationChannel(
                         PROMPT_CHANNEL, "Prompts waiting", NotificationManager.IMPORTANCE_HIGH));
+                manager.createNotificationChannel(new NotificationChannel(
+                        PROBLEM_CHANNEL, "Bridge problems", NotificationManager.IMPORTANCE_HIGH));
             }
         }
     }
@@ -282,16 +334,24 @@ public final class WatchService extends Service {
 
     }
 
-    private Notification buildNotification() {
+    private Notification buildNotification(BridgeHealth.Result health) {
         Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
+        if (health != null) {
+            builder.setStyle(new Notification.BigTextStyle().bigText(health.text()))
+                    .setColor(health.level == BridgeHealth.RED ? 0xFFB71C1C
+                            : health.level == BridgeHealth.AMBER ? 0xFFE65100 : 0xFF1B5E20);
+        }
         return builder
-                .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
-                .setContentTitle("Chatbot Folder Agent is watching")
-                .setContentText("Tap to reopen the chatbot and resume folder processing.")
+                .setSmallIcon(health != null && health.level == BridgeHealth.RED
+                        ? android.R.drawable.stat_notify_error : android.R.drawable.stat_notify_sync_noanim)
+                .setContentTitle(health == null ? "Chatbot Folder Agent is watching" : health.headline)
+                .setContentText(health == null || health.lines.isEmpty()
+                        ? "Tap to reopen the chatbot and resume folder processing." : health.lines.get(0))
                 .setContentIntent(openPendingIntent())
                 .setOngoing(true)
+                .setOnlyAlertOnce(true)
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .build();
     }
