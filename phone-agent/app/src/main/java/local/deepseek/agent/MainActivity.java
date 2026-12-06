@@ -13,6 +13,7 @@ import android.view.View;
 import android.view.WindowManager;
 import android.webkit.WebChromeClient;
 import android.webkit.CookieManager;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -43,6 +44,14 @@ import java.util.Set;
 public class MainActivity extends Activity {
     private static final int PICK_FOLDER = 1;
     private boolean pageReady;
+    // Page watchdog (6 Dec 2026): a network drop left the chatbot page blank and the watcher stuck on
+    // "Restoring…" until someone tapped. Now the page reloads by itself and the watcher starts anyway.
+    private long pageNotReadySince = 0;
+    private long lastPageLoadAt = 0;
+    private int pageRetries = 0;
+    private String lastPageError = "";
+    private static final long PAGE_RETRY_BASE_MS = 15_000L;
+    private static final long PAGE_RETRY_MAX_MS = 120_000L;
     private boolean destroyed;
     private static final String PREFS = "agent_state";
     private static final String PROVIDER_DEEPSEEK = "DeepSeek";
@@ -110,6 +119,12 @@ public class MainActivity extends Activity {
         buildUi();
         healthHandler.post(healthTick);
         web.loadUrl(providerUrl());
+        lastPageLoadAt = System.currentTimeMillis();
+        if (resumeAfterPageLoad) {
+            // Start watching at once: requests simply wait until the page is ready (canAcceptJob).
+            resumeAfterPageLoad = false;
+            startWatching(true);
+        }
         showStatus(resumeAfterPageLoad
                 ? "Restoring the saved watcher state…"
                 : "Sign in to " + selectedProvider + " in this app. Choose one shared folder for prompts and replies, then tap Start.");
@@ -173,6 +188,7 @@ public class MainActivity extends Activity {
             @Override public void onPageFinished(WebView view, String url) {
                 if (view != web || destroyed) return;
                 pageReady = url.startsWith(providerUrl());
+                if (pageReady) { pageRetries = 0; pageNotReadySince = 0; lastPageError = ""; }
                 if (pendingFresh != null && pageReady) {
                     WatchService.Job fresh = pendingFresh;
                     pendingFresh = null;
@@ -184,6 +200,15 @@ public class MainActivity extends Activity {
                     resumeAfterPageLoad = false;
                     if (!running) startWatching(true);
                 }
+            }
+            @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                if (view == web) lastPageLoadAt = System.currentTimeMillis();
+            }
+            @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (view != web || destroyed || request == null || !request.isForMainFrame()) return;
+                pageReady = false;
+                lastPageError = error == null || error.getDescription() == null ? "" : error.getDescription().toString();
+                showStatus(selectedProvider + " page did not load (" + lastPageError + "). Reloading by itself.");
             }
             @Override public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
                 if (view != web || destroyed) return true;
@@ -778,9 +803,48 @@ public class MainActivity extends Activity {
 
     private void showHealth(BridgeHealth.Result result) {
         if (health == null || destroyed) return;
-        health.setText(result.text());
-        health.setBackgroundColor(result.level == BridgeHealth.RED ? 0xFFB71C1C
-                : result.level == BridgeHealth.AMBER ? 0xFFE65100 : 0xFF1B5E20);
+        long now = System.currentTimeMillis();
+        String pageLine = checkPage(now);
+        int level = result.level;
+        String text = result.text();
+        if (pageLine != null) {
+            int pageLevel = now - pageNotReadySince > 5 * 60_000L ? BridgeHealth.RED : BridgeHealth.AMBER;
+            if (pageLevel > level) {
+                level = pageLevel;
+                text = (pageLevel == BridgeHealth.RED ? "🔴 Bridge problem: " : "🟠 Bridge: ") + pageLine
+                        + "\n" + String.join("\n", result.lines);
+            } else {
+                text = text + "\n" + pageLine;
+            }
+        }
+        health.setText(text);
+        health.setBackgroundColor(level == BridgeHealth.RED ? 0xFFB71C1C
+                : level == BridgeHealth.AMBER ? 0xFFE65100 : 0xFF1B5E20);
+    }
+
+    /**
+     * Page watchdog, run with each health refresh: if the chatbot page is not ready while no request is
+     * running, reload it with growing gaps (15 s, 30 s, 60 s, then every 2 min). Returns a line for the
+     * health bar once the page has been missing for a minute, else null.
+     */
+    private String checkPage(long now) {
+        if (busy || pendingFresh != null || (web != null && pageReady)) {
+            pageNotReadySince = 0;
+            return null;
+        }
+        if (pageNotReadySince == 0) pageNotReadySince = now;
+        long wait = Math.min(PAGE_RETRY_MAX_MS, PAGE_RETRY_BASE_MS << Math.min(pageRetries, 4));
+        if (web != null && now - lastPageLoadAt >= wait) {
+            pageRetries++;
+            lastPageLoadAt = now;
+            WatchService.recordStop(this, "Chatbot page not ready; reload " + pageRetries
+                    + (lastPageError.isEmpty() ? "" : " after: " + lastPageError));
+            web.loadUrl(providerUrl());
+        }
+        if (now - pageNotReadySince < 60_000L) return null;
+        return selectedProvider + " page not loaded for " + BridgeHealth.ago(now - pageNotReadySince)
+                + "; reloading by itself (try " + pageRetries + ")"
+                + (lastPageError.isEmpty() ? "" : ". Last error: " + lastPageError) + ".";
     }
 
     /** Queue an interrupted request to be sent again at once, in a new chat (no tap needed). */

@@ -68,7 +68,8 @@ final class BridgeHealth {
 
         String text() {
             StringBuilder b = new StringBuilder(headline);
-            for (String line : lines) b.append('\n').append(line);
+            // The headline already repeats the worst line; don't print it twice.
+            for (String line : lines) if (!headline.endsWith(line)) b.append('\n').append(line);
             return b.toString();
         }
     }
