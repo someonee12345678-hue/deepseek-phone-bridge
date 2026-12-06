@@ -40,6 +40,9 @@ public final class WatchService extends Service {
     private static final String PROBLEM_CHANNEL = "bridge_problem";
     private static final int PROBLEM_ID = 4103;
     private static final long HEALTH_CHECK_MS = 15_000L;
+    // Bot access to Termux (6 Dec 2026): a notification each time the runner grants a bot access, with its reason.
+    private static final String ACCESS_CHANNEL = "bot_access";
+    private static final int ACCESS_ID = 4104;
     private int lastHealthLevel = -1;
     private String lastHealthText = "";
     private static WeakReference<MainActivity> activity = new WeakReference<>(null);
@@ -156,7 +159,8 @@ public final class WatchService extends Service {
                 scanner.execute(() -> {
                     BridgeHealth.Result result = HealthReader.read(getContentResolver(), folder, state(),
                             System.currentTimeMillis());
-                    handler.post(() -> showHealth(result));
+                    String accessLog = HealthReader.readNamed(getContentResolver(), folder, HealthReader.ACCESS_LOG);
+                    handler.post(() -> { showHealth(result); notifyAccess(accessLog); });
                 });
             } catch (java.util.concurrent.RejectedExecutionException ignored) {
                 return;
@@ -189,6 +193,37 @@ public final class WatchService extends Service {
             manager.cancel(PROBLEM_ID);
         }
         lastHealthLevel = result.level;
+    }
+
+    /** Notify once for every "granted" event newer than the last one shown. */
+    private void notifyAccess(String logText) {
+        if (logText == null || scanner.isShutdown()) return;
+        long seen = state().getLong("last_access_seen", 0);
+        long newest = seen;
+        for (String raw : logText.split("\n")) {
+            try {
+                org.json.JSONObject e = new org.json.JSONObject(raw);
+                long t = (long) (e.optDouble("time", 0) * 1000);
+                if (t <= seen) continue;
+                newest = Math.max(newest, t);
+                if (seen == 0 || !"granted".equals(e.optString("event"))) continue;  // first run: don't replay history
+                NotificationManager manager = getSystemService(NotificationManager.class);
+                if (manager == null) continue;
+                String title = "Bot using Termux: " + e.optString("author", "?");
+                String text = e.optString("why", "") + " (issue #" + e.optInt("issue") + ")";
+                manager.notify(ACCESS_ID + (int) (t % 1000), new Notification.Builder(this, ACCESS_CHANNEL)
+                        .setSmallIcon(android.R.drawable.ic_dialog_info)
+                        .setContentTitle(title)
+                        .setContentText(text)
+                        .setStyle(new Notification.BigTextStyle().bigText(text))
+                        .setContentIntent(openPendingIntent())
+                        .setAutoCancel(true).build());
+            } catch (Exception ignored) {
+                // skip a half-written line
+            }
+        }
+        if (newest != seen) state().edit().putLong("last_access_seen", newest == 0 ? 1 : newest).apply();
+        else if (seen == 0) state().edit().putLong("last_access_seen", 1).apply();
     }
 
     private void dispatch(Job job) {
@@ -335,6 +370,8 @@ public final class WatchService extends Service {
                         PROMPT_CHANNEL, "Prompts waiting", NotificationManager.IMPORTANCE_HIGH));
                 manager.createNotificationChannel(new NotificationChannel(
                         PROBLEM_CHANNEL, "Bridge problems", NotificationManager.IMPORTANCE_HIGH));
+                manager.createNotificationChannel(new NotificationChannel(
+                        ACCESS_CHANNEL, "Bot access to Termux", NotificationManager.IMPORTANCE_DEFAULT));
             }
         }
     }

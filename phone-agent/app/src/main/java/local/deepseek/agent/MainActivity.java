@@ -77,6 +77,14 @@ public class MainActivity extends Activity {
     // "Install update" button (6 Dec 2026): shown when the worker has left a newer build in the shared folder.
     private Button updateButton;
     private HealthReader.Update pendingUpdate;
+    // Bot access to Termux (6 Dec 2026): Micah's on/off switch and allowed accounts, plus a visible log of
+    // every time a bot is granted or refused access, and why.
+    private Button shellToggle;
+    private Button allowedButton;
+    private TextView accessLogView;
+    private boolean shellEnabled = true;
+    private final java.util.List<String> allowedAccounts = new java.util.ArrayList<>();
+    private org.json.JSONArray accessChanges = new org.json.JSONArray();
     private final Handler healthHandler = new Handler();
     private final java.util.concurrent.ExecutorService healthExecutor =
             java.util.concurrent.Executors.newSingleThreadExecutor();
@@ -165,6 +173,17 @@ public class MainActivity extends Activity {
         updateButton = new Button(this);
         updateButton.setVisibility(android.view.View.GONE);
         updateButton.setOnClickListener(v -> installUpdate());
+        shellToggle = new Button(this);
+        shellToggle.setText("Bots can use Termux: checking…");
+        shellToggle.setOnClickListener(v -> saveAccess(!shellEnabled, new java.util.ArrayList<>(allowedAccounts),
+                "Termux access for bots switched " + (shellEnabled ? "OFF" : "ON") + " in the app"));
+        allowedButton = new Button(this);
+        allowedButton.setText("Allowed accounts: …");
+        allowedButton.setOnClickListener(v -> editAllowedAccounts());
+        accessLogView = new TextView(this);
+        accessLogView.setPadding(24, 8, 24, 8);
+        accessLogView.setTextSize(13);
+        accessLogView.setText("Termux access log: none yet.");
         Button reopen = new Button(this);
         reopen.setText("Allow automatic reopening");
         reopen.setOnClickListener(v -> startActivity(new Intent(
@@ -174,6 +193,7 @@ public class MainActivity extends Activity {
         controls.addView(updateButton);
         controls.addView(reopen);
         controls.addView(providerButton); controls.addView(folder); controls.addView(runButton); controls.addView(retry); controls.addView(status);
+        controls.addView(shellToggle); controls.addView(allowedButton); controls.addView(accessLogView);
         ScrollView scroller = new ScrollView(this); scroller.addView(controls);
         root.addView(scroller, new LinearLayout.LayoutParams(-1, -2));
         installWebView(root);
@@ -800,7 +820,9 @@ public class MainActivity extends Activity {
                     BridgeHealth.Result result = HealthReader.read(getContentResolver(), tree, prefs,
                             System.currentTimeMillis());
                     HealthReader.Update update = HealthReader.readUpdate(getContentResolver(), tree);
-                    healthHandler.post(() -> { showHealth(result); showUpdate(update); });
+                    String access = HealthReader.readNamed(getContentResolver(), tree, HealthReader.ACCESS_FILE);
+                    String accessLog = HealthReader.readNamed(getContentResolver(), tree, HealthReader.ACCESS_LOG);
+                    healthHandler.post(() -> { showHealth(result); showUpdate(update); showAccess(access, accessLog); });
                 });
             } catch (java.util.concurrent.RejectedExecutionException ignored) {
                 return;
@@ -853,6 +875,110 @@ public class MainActivity extends Activity {
         return selectedProvider + " page not loaded for " + BridgeHealth.ago(now - pageNotReadySince)
                 + "; reloading by itself (try " + pageRetries + ")"
                 + (lastPageError.isEmpty() ? "" : ". Last error: " + lastPageError) + ".";
+    }
+
+    /** Show the switch, the allowed accounts and the newest access events (runner log + changes made here). */
+    private void showAccess(String accessJson, String logText) {
+        if (shellToggle == null || destroyed) return;
+        allowedAccounts.clear();
+        shellEnabled = true;
+        accessChanges = new org.json.JSONArray();
+        if (accessJson == null) {
+            allowedAccounts.add(HealthReader.OWNER_LOGIN);
+        } else {
+            try {
+                org.json.JSONObject json = new org.json.JSONObject(accessJson);
+                shellEnabled = json.optBoolean("shell_enabled", true);
+                org.json.JSONArray allowed = json.optJSONArray("allowed_authors");
+                if (allowed == null) allowedAccounts.add(HealthReader.OWNER_LOGIN);
+                else for (int i = 0; i < allowed.length(); i++) allowedAccounts.add(allowed.optString(i));
+                org.json.JSONArray changes = json.optJSONArray("changes");
+                if (changes != null) accessChanges = changes;
+            } catch (Exception e) {
+                shellEnabled = false;  // same fail-safe as the runner: unreadable means off
+            }
+        }
+        shellToggle.setText(shellEnabled ? "Bots can use Termux: ON (tap to turn off)" : "Bots can use Termux: OFF (tap to turn on)");
+        allowedButton.setText("Allowed accounts: " + (allowedAccounts.isEmpty() ? "none" : String.join(", ", allowedAccounts)) + " (tap to edit)");
+        java.util.List<long[]> order = new java.util.ArrayList<>();
+        java.util.List<String> lines = new java.util.ArrayList<>();
+        java.time.ZoneId zone = java.time.ZoneId.systemDefault();
+        if (logText != null) {
+            for (String raw : logText.split("\n")) {
+                if (raw.trim().isEmpty()) continue;
+                try {
+                    org.json.JSONObject e = new org.json.JSONObject(raw);
+                    long t = (long) (e.optDouble("time", 0) * 1000);
+                    String event = e.optString("event", "?");
+                    String who = e.optString("author", "?");
+                    String text;
+                    if ("granted".equals(event)) text = "GRANTED to " + who + " (#" + e.optInt("issue") + "): " + e.optString("why", "");
+                    else if ("finished".equals(event)) text = "finished #" + e.optInt("issue") + " for " + who + ": exit " + e.optInt("exit", -1) + ", " + Math.round(e.optDouble("duration_s", 0)) + " s";
+                    else if ("refused".equals(event)) text = "REFUSED " + who + " (#" + e.optInt("issue") + "): " + e.optString("reason", "");
+                    else text = event + " " + who;
+                    order.add(new long[]{t, lines.size()});
+                    lines.add(BridgeHealth.CLOCK.format(java.time.Instant.ofEpochMilli(t).atZone(zone)) + " " + text);
+                } catch (Exception ignored) {
+                    // a half-written line; the next refresh shows it
+                }
+            }
+        }
+        for (int i = 0; i < accessChanges.length(); i++) {
+            org.json.JSONObject c = accessChanges.optJSONObject(i);
+            if (c == null) continue;
+            long t = (long) (c.optDouble("time", 0) * 1000);
+            order.add(new long[]{t, lines.size()});
+            lines.add(BridgeHealth.CLOCK.format(java.time.Instant.ofEpochMilli(t).atZone(zone)) + " " + c.optString("change", ""));
+        }
+        order.sort((a, b) -> Long.compare(b[0], a[0]));
+        StringBuilder b = new StringBuilder("Termux access log (newest first):");
+        if (order.isEmpty()) b.append("\nnone yet.");
+        for (int i = 0; i < Math.min(8, order.size()); i++) b.append("\n").append(lines.get((int) order.get(i)[1]));
+        accessLogView.setText(b.toString());
+    }
+
+    private void editAllowedAccounts() {
+        android.widget.EditText input = new android.widget.EditText(this);
+        input.setText(String.join(", ", allowedAccounts));
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("GitHub accounts allowed to use Termux")
+                .setMessage("Separate accounts with commas. Leave empty to allow no one.")
+                .setView(input)
+                .setPositiveButton("Save", (d, w) -> {
+                    java.util.List<String> accounts = new java.util.ArrayList<>();
+                    for (String part : input.getText().toString().split("[,\\s]+")) if (!part.trim().isEmpty()) accounts.add(part.trim());
+                    saveAccess(shellEnabled, accounts, "Allowed accounts set in the app to: "
+                            + (accounts.isEmpty() ? "none" : String.join(", ", accounts)));
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    /** Write bot-access.json (read by the phone runner before every bot command) and log the change. */
+    private void saveAccess(boolean enabled, java.util.List<String> accounts, String change) {
+        if (inputTree == null) { showStatus("Choose the shared folder first."); return; }
+        Uri tree = inputTree;
+        org.json.JSONArray previous = accessChanges;
+        healthExecutor.execute(() -> {
+            try {
+                org.json.JSONObject json = new org.json.JSONObject();
+                json.put("schema", 1);
+                json.put("shell_enabled", enabled);
+                json.put("allowed_authors", new org.json.JSONArray(accounts));
+                json.put("updated_at", java.time.OffsetDateTime.now().toString());
+                json.put("updated_by", "Folder Agent app");
+                org.json.JSONArray changes = new org.json.JSONArray();
+                int start = Math.max(0, previous.length() - 19);
+                for (int i = start; i < previous.length(); i++) changes.put(previous.opt(i));
+                changes.put(new org.json.JSONObject().put("time", System.currentTimeMillis() / 1000.0).put("change", change));
+                json.put("changes", changes);
+                writeAtomically(tree, HealthReader.ACCESS_FILE, json.toString(2) + "\n");
+                WatchService.recordStop(this, change);
+                healthHandler.post(() -> showStatus(change + "."));
+            } catch (Exception e) {
+                healthHandler.post(() -> showStatus("Could not save the Termux access setting: " + e.getClass().getSimpleName()));
+            }
+        });
     }
 
     private long installedVersionCode() {

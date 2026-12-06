@@ -83,6 +83,22 @@ final class HealthReader {
         }
     }
 
+    /** Bot access to Termux (6 Dec 2026): the switch and allowed accounts set in this app, plus the runner's log. */
+    static final String ACCESS_FILE = "bot-access.json";
+    static final String ACCESS_LOG = "bot-access-log.jsonl";
+    static final String OWNER_LOGIN = "someonee12345678-hue";
+
+    /** Text of one named file in the shared folder, or null. */
+    static String readNamed(ContentResolver resolver, String tree, String name) {
+        if (tree == null) return null;
+        try {
+            Uri file = list(resolver, Uri.parse(tree)).get(name);
+            return file == null ? null : readText(resolver, file);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     /** A newer Folder Agent build the worker left in the shared folder (6 Dec 2026). */
     static final class Update {
         final long versionCode;

@@ -88,6 +88,12 @@ If validation, commit, push, or PR creation fails, the issue stays open and the 
   - 🟢 green otherwise.
 - **No taps needed (0.5.0).** An interrupted request (app closed, updated or crashed) is sent again by itself in a new chat. After the 1/3/10-minute retries it is reported to GitHub once, then retried every 30 minutes for about a day. Watching resumes by itself after a phone restart or an app update if it was on before.
 - Every line in `~/bridge.log` starts with the local time.
+- **Termux access for bots (0.5.3).** These controls sit on the app's screen, with no shell commands needed:
+  - **Bots can use Termux: ON/OFF**, a toggle;
+  - **Allowed accounts**, which you edit with a tap.
+  The app saves both to `bot-access.json` in the shared folder. The phone runner reads that file before every bot command (Opencode- #195).
+  - The screen shows the **Termux access log**: every time a bot is granted or refused access, with its stated reason and the result, plus every change you made to the switch or the accounts.
+  - A notification pops up each time a bot is granted access.
 - **Install update button (0.5.2).** After each APK build, the worker also puts the APK and `folder-agent-update.json` (version and SHA-256) into the shared folder. When that version is newer than the installed app, the Folder Agent shows **Install update <version>**. Tapping it checks the SHA-256, then opens Android's installer, so it's one tap plus Install. The first time, Android asks to allow "Install unknown apps" for Folder Agent.
 - The response file ends in `.response.txt`; the phone app skips it when scanning for new prompts.
 - ChatGPT or Claude can create/read issue requests through their GitHub integrations, but neither has direct access to the phone's Termux process. Termux is the local transport.
