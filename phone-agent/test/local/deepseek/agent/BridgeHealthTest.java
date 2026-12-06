@@ -25,6 +25,7 @@ public final class BridgeHealthTest {
         notStartedTurnsAmberAfterTwoMinutes();
         worstLevelWins();
         agoFormats();
+        headlineNotRepeated();
         if (failures > 0) {
             System.out.println(failures + " check(s) failed");
             System.exit(1);
@@ -120,6 +121,14 @@ public final class BridgeHealthTest {
                 new BridgeHealth.Request(52, "retry_wait", NOW, NOW + 60_000L));
         check("worst level wins", r.level == BridgeHealth.RED);
         check("headline is the red line", r.headline.startsWith("🔴 Bridge problem: Can't reach GitHub"));
+    }
+
+    private static void headlineNotRepeated() {
+        BridgeHealth.Result r = run(beat(30_000L, 2), true);
+        String text = r.text();
+        int first = text.indexOf("Can't reach GitHub");
+        check("red line shown once", first >= 0 && text.indexOf("Can't reach GitHub", first + 1) < 0);
+        check("other lines still shown", text.contains("No requests waiting."));
     }
 
     private static void agoFormats() {
