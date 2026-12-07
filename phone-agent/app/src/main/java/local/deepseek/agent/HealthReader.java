@@ -152,6 +152,20 @@ final class HealthReader {
         return Double.isNaN(seconds) || seconds <= 0 ? 0 : (long) (seconds * 1000);
     }
 
+    /** All files in the shared folder by name (used to overwrite bot-access.json in place). */
+    static Map<String, Uri> listFiles(ContentResolver resolver, Uri tree) throws Exception {
+        return list(resolver, tree);
+    }
+
+    /** The name the storage provider actually gave a document, or null. */
+    static String displayName(ContentResolver resolver, Uri doc) {
+        try (Cursor c = resolver.query(doc, new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
+            return c != null && c.moveToFirst() ? c.getString(0) : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     private static Map<String, Uri> list(ContentResolver resolver, Uri tree) throws Exception {
         Map<String, Uri> result = new HashMap<>();
         String rootId = DocumentsContract.getTreeDocumentId(tree);

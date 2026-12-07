@@ -798,6 +798,43 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * Overwrite one small file in the shared folder in place (6 Dec 2026, 0.5.4).
+     * writeAtomically renames a temporary file onto the name, but when the name already
+     * exists the storage provider makes a renamed copy ("bot-access (1).json") instead,
+     * so the second Termux switch change never reached the runner. Writing in place is
+     * safe here: a half-written bot-access.json is invalid JSON, which the runner treats
+     * as shell OFF. The save is read back, and copies left by the old save are removed.
+     */
+    private void overwriteFile(Uri tree, String name, String text) throws Exception {
+        Uri target = HealthReader.listFiles(getContentResolver(), tree).get(name);
+        if (target == null) {
+            Uri parent = DocumentsContract.buildDocumentUriUsingTree(
+                    tree, DocumentsContract.getTreeDocumentId(tree));
+            target = DocumentsContract.createDocument(getContentResolver(), parent, "application/json", name);
+            if (target == null) throw new IllegalStateException("Could not create " + name);
+            String made = HealthReader.displayName(getContentResolver(), target);
+            if (!name.equals(made)) {
+                try { DocumentsContract.deleteDocument(getContentResolver(), target); } catch (Exception ignored) {}
+                throw new IllegalStateException("Storage named the file " + made + " instead of " + name);
+            }
+        }
+        try (OutputStream out = getContentResolver().openOutputStream(target, "wt")) {
+            if (out == null) throw new IllegalStateException("Could not open " + name);
+            out.write(text.getBytes(StandardCharsets.UTF_8)); out.flush();
+        }
+        String back = HealthReader.readNamed(getContentResolver(), tree.toString(), name);
+        if (!text.equals(back)) throw new IllegalStateException("The saved " + name + " did not read back the same");
+        String stem = name.endsWith(".json") ? name.substring(0, name.length() - 5) : name;
+        for (java.util.Map.Entry<String, Uri> e : HealthReader.listFiles(getContentResolver(), tree).entrySet()) {
+            String n = e.getKey();
+            boolean stray = (n.startsWith(stem + " (") && n.endsWith(").json")) || n.startsWith("." + name + ".part");
+            if (stray) {
+                try { DocumentsContract.deleteDocument(getContentResolver(), e.getValue()); } catch (Exception ignored) {}
+            }
+        }
+    }
+
     private static String sha256(String value) throws Exception {
         byte[] bytes = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
         StringBuilder b = new StringBuilder(); for (byte x : bytes) b.append(String.format(Locale.ROOT, "%02x", x)); return b.toString();
@@ -972,7 +1009,7 @@ public class MainActivity extends Activity {
                 for (int i = start; i < previous.length(); i++) changes.put(previous.opt(i));
                 changes.put(new org.json.JSONObject().put("time", System.currentTimeMillis() / 1000.0).put("change", change));
                 json.put("changes", changes);
-                writeAtomically(tree, HealthReader.ACCESS_FILE, json.toString(2) + "\n");
+                overwriteFile(tree, HealthReader.ACCESS_FILE, json.toString(2) + "\n");
                 WatchService.recordStop(this, change);
                 healthHandler.post(() -> showStatus(change + "."));
             } catch (Exception e) {
