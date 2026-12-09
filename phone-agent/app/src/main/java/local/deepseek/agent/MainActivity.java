@@ -85,6 +85,20 @@ public class MainActivity extends Activity {
         "for(const t of [document.activeElement,document.body,document]){if(t)t.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',keyCode:27,bubbles:true}));}" +
         "window.__pbMore=0;return 'closed';})()";
     private static final long QWEN_SURVEY_EVERY_MS = 6 * 60 * 60 * 1000L;
+    /** "EMPTY" when no message of either side is on screen (a new chat), else "USED:<count>". */
+    private static final String EMPTY_CHAT_SCRIPT = "(() => {const v=e=>!!(e&&e.getClientRects().length);" +
+        "const sel='[data-message-role],[data-message-author-role],[data-role=user],[data-role=assistant],[data-testid=user-message]," +
+        "[data-testid=chat-message],[class*=user-message],[class*=chat-message],.chat-user,.chat-assistant,.ds-markdown,.qwen-markdown';" +
+        "const n=[...document.querySelectorAll(sel)].filter(v).filter(e=>(e.innerText||'').trim()).length;" +
+        "return n===0?'EMPTY':'USED:'+n;})()";
+    /** Click Qwen's own new-chat control, found by its label, title, test id or class. */
+    private static final String QWEN_NEW_CHAT_SCRIPT = "(() => {const v=e=>!!(e&&e.getClientRects().length);" +
+        "const c=[...document.querySelectorAll('button,[role=button],a,[class*=new-chat],[class*=newChat],[class*=new_chat]')].filter(v).filter(e=>{" +
+        "const t=((e.getAttribute('aria-label')||'')+' '+(e.title||'')+' '+(e.getAttribute('data-testid')||'')+' '+String(e.getAttribute('class')||'')" +
+        "+' '+(e.children.length<=2?(e.innerText||''):'')).toLowerCase();" +
+        "return /new[\\s_-]?chat|new[\\s_-]?conversation|\u65b0\u5efa\u5bf9\u8bdd|\u65b0\u5bf9\u8bdd|\u65b0\u804a\u5929/.test(t);});" +
+        "if(!c.length) return 'NOT_FOUND';const t=c[0];t.click();" +
+        "return 'CLICKED:'+(t.tagName||'').toLowerCase()+'.'+String(t.getAttribute('class')||'').trim().split(/\\s+/).slice(0,2).join('.');})()";
     private static final String KNOWN_SEND_SELECTOR = ".message-input-right-button-send,#send-message-button";
     // Before every Qwen job the app checks which model the new chat opened with (Micah, 9 Dec 13:43:
     // "Qwen4 keeps changing to lower model on its own"). It takes the newest text model the account lists
@@ -724,6 +738,16 @@ public class MainActivity extends Activity {
             }
             handler.removeCallbacks(replyTick);
             status("Opening a new " + provider + " chat for " + job.name + "…");
+            if (PROVIDER_QWEN.equals(provider) && pageReady) {
+                // Keep the page, and with it the model picked in it: a page load puts Qwen back on its
+                // default model (Micah, 9 Dec 15:31: "ensure that it stays on there and doesn't switch").
+                openQwenChatInPage(job);
+                return;
+            }
+            reloadForFreshChat(job);
+        }
+
+        void reloadForFreshChat(WatchService.Job job) {
             pendingFresh = job;
             pageReady = false;
             web.loadUrl(newChatUrl());
@@ -733,6 +757,36 @@ public class MainActivity extends Activity {
                     holdForRetry(job, "The new " + provider + " chat didn't open.");
                 }
             }, FRESH_CHAT_TIMEOUT_MS);
+        }
+
+        /**
+         * Qwen only: start the new chat inside the page (Qwen's own new-chat button), so the model stays
+         * as picked. If the page is already an empty chat, use it. If the button is missing or the chat
+         * isn't empty afterwards, fall back to loading a new page; the model check then switches back.
+         */
+        void openQwenChatInPage(WatchService.Job job) {
+            web.evaluateJavascript(EMPTY_CHAT_SCRIPT, before -> {
+                if (active != job || !busy || web == null) return;
+                if ("EMPTY".equals(parseString(before))) {
+                    startInFreshChat(job);
+                    return;
+                }
+                web.evaluateJavascript(QWEN_NEW_CHAT_SCRIPT, clicked -> {
+                    if (active != job || !busy || web == null) return;
+                    if (!parseString(clicked).startsWith("CLICKED")) {
+                        reloadForFreshChat(job);
+                        return;
+                    }
+                    handler.postDelayed(() -> {
+                        if (active != job || !busy || web == null) return;
+                        web.evaluateJavascript(EMPTY_CHAT_SCRIPT, after -> {
+                            if (active != job || !busy || web == null) return;
+                            if ("EMPTY".equals(parseString(after))) startInFreshChat(job);
+                            else reloadForFreshChat(job);
+                        });
+                    }, FRESH_CHAT_SETTLE_MS);
+                });
+            });
         }
 
         void startInFreshChat(WatchService.Job job) {
