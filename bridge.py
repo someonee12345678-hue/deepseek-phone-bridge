@@ -36,7 +36,8 @@ CODE_TITLE_PREFIXES = ("[DeepSeek-Code]", "[Claude-Code]", "[Qwen-Code]",
                        GENERIC_CODE_TITLE_PREFIX.rstrip())
 MAX_COMMENT_BYTES = 60_000
 TARGET_OWNER = "someonee12345678-hue"
-TARGET_NAMES = {"apccs", "uclrcde", "omniguide", "corolla-obd"}
+# Opencode- added 9 Dec 2026 (Micah: "go DeepSeek"): the case-law engine and the research library live there.
+TARGET_NAMES = {"apccs", "uclrcde", "omniguide", "corolla-obd", "Opencode-"}
 SMOKE_TARGET = f"{TARGET_OWNER}/phone-bridge-smoke-test"
 SMOKE_PROOF = "bridge-smoke-proof.txt"
 MAX_FILES_BYTES = 48_000
