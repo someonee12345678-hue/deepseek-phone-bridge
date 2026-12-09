@@ -80,6 +80,44 @@ class RoutingTests(unittest.TestCase):
             self.assertIn("Answer using synthetic data.", saved)
             self.assertEqual(state["jobs"]["901"]["status"], "waiting_for_phone_reply")
 
+    def test_universal_job_accepts_qwen_as_provider(self):
+        job = job_protocol.parse_generic_job(
+            "[Builder-Code] Add a synthetic example",
+            "UNIVERSAL-BUILDER-JOB/1\nTASK: code\nPROVIDER: Qwen\n"
+            "TARGET: someonee12345678-hue/apccs\nFILES: examples/new_sample.py\n"
+            "READY: no\n\nPROMPT:\nAdd only made-up sample data.",
+        )
+        self.assertEqual(job["provider"], "Qwen")
+
+    def test_qwen_title_writes_qwen_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = {"schema": 1, "jobs": {}}
+            issue = {
+                "number": 905,
+                "title": "[Qwen] Synthetic question",
+                "author": {"login": "owner"},
+                "body": bridge.PROTOCOL + "\nPROMPT:\nAnswer using synthetic data.",
+            }
+            bridge.process_issue(issue, QUEUE, "owner", root / "in", root / "out",
+                                 None, state, root / "state.json")
+            saved = (root / "in" / bridge.make_input_name(905)).read_text(encoding="utf-8")
+            self.assertIn("PHONE-CHAT-PROVIDER: Qwen", saved)
+
+    def test_qwen_code_title_uses_managed_checkout_not_code_repo(self):
+        self.assertTrue("[Qwen-Code] x".startswith(bridge.CODE_TITLE_PREFIXES))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = {"schema": 1, "jobs": {}}
+            issue = {"number": 906, "title": "[Qwen-Code] fixture",
+                     "author": {"login": "owner"},
+                     "body": bridge.PROTOCOL + "\nPROMPT:\nChange a made-up file."}
+            with patch.object(bridge, "report_code_state") as report:
+                bridge.process_issue(issue, QUEUE, "owner", root / "in", root / "out",
+                                     None, state, root / "state.json")
+            # Routed like DeepSeek: it reaches target parsing instead of stopping for --code-repo.
+            self.assertEqual(report.call_args[0][2], "invalid-target")
+
     def test_finished_build_publishes_release_and_closes_issue(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

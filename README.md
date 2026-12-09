@@ -13,7 +13,9 @@ The bridge only accepts owner-authored issues in its protocol. It does not execu
 
 ## Chatbot choices
 
-In the Android app, tap **Chatbot: DeepSeek** or **Chatbot: Claude** to choose a provider. The choice is saved on the phone. Sign in to that chatbot in the WebView, choose the shared folder once, and start watching.
+In the Android app, tap **Chatbot** and pick DeepSeek, Claude or Qwen to choose a provider. The choice is saved on the phone. Sign in to that chatbot in the WebView, choose the shared folder once, and start watching.
+
+**Qwen (added in 0.5.5, 9 Dec 2026).** Sign in with email; Google sign-in does not work inside an app's WebView. Then pick Qwen4-Max in Qwen's own model menu once; the site remembers it. Use `[Qwen]` for text issues and `[Qwen-Code]` for code issues (same managed checkouts as DeepSeek), or `PROVIDER: Qwen` in a universal job. Code and made-up data only, never case text. Qwen's terms (as quoted in Opencode- research #272) forbid bots and automated access, so a Qwen account driven by this app may be limited or closed; use a Qwen account that nothing else depends on. Only one chatbot is active at a time; prompts for the other chatbots wait in the folder until it is selected.
 
 The selectors for the two chat sites can change over time. If the app cannot identify the composer, send control, or finished answer, it holds the request instead of silently resending it. Claude support must still be confirmed on the target phone after building and installing this version.
 

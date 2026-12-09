@@ -68,6 +68,9 @@ public class MainActivity extends Activity {
     private static final long SLOW_RETRY_MS = 30 * 60_000L;
     private static final int SLOW_RETRY_LIMIT = 48;
     private static final String PROVIDER_CLAUDE = "Claude";
+    // Qwen (Alibaba) web chat, added 9 Dec 2026 at Micah's request for Qwen4 coding work.
+    // Google sign-in does not work inside an app's WebView, so the hint asks for email sign-in.
+    private static final String PROVIDER_QWEN = "Qwen";
     private final Handler handler = new Handler();
     private final Set<String> completed = new HashSet<>();
     private WebView web;
@@ -118,7 +121,9 @@ public class MainActivity extends Activity {
         super.onCreate(state);
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         selectedProvider = prefs.getString("chatbot_provider", PROVIDER_DEEPSEEK);
-        if (!PROVIDER_CLAUDE.equals(selectedProvider)) selectedProvider = PROVIDER_DEEPSEEK;
+        if (!PROVIDER_CLAUDE.equals(selectedProvider) && !PROVIDER_QWEN.equals(selectedProvider)) {
+            selectedProvider = PROVIDER_DEEPSEEK;
+        }
         String shared = prefs.getString("shared_tree", null);
         if (shared != null) {
             inputTree = Uri.parse(shared);
@@ -260,11 +265,23 @@ public class MainActivity extends Activity {
     }
 
     private String newChatUrl() {
-        return PROVIDER_CLAUDE.equals(selectedProvider) ? "https://claude.ai/new" : "https://chat.deepseek.com/";
+        if (PROVIDER_CLAUDE.equals(selectedProvider)) return "https://claude.ai/new";
+        if (PROVIDER_QWEN.equals(selectedProvider)) return "https://chat.qwen.ai/";
+        return "https://chat.deepseek.com/";
     }
 
     private String providerUrl() {
-        return PROVIDER_CLAUDE.equals(selectedProvider) ? "https://claude.ai/" : "https://chat.deepseek.com/";
+        if (PROVIDER_CLAUDE.equals(selectedProvider)) return "https://claude.ai/";
+        if (PROVIDER_QWEN.equals(selectedProvider)) return "https://chat.qwen.ai/";
+        return "https://chat.deepseek.com/";
+    }
+
+    private String signInHint() {
+        if (PROVIDER_QWEN.equals(selectedProvider)) {
+            return "Opening Qwen. Sign in with email (Google sign-in doesn't work inside apps), "
+                    + "pick Qwen4-Max in Qwen's model menu, then tap Start watching.";
+        }
+        return "Opening " + selectedProvider + ". Sign in, then tap Start watching.";
     }
 
     private void chooseProvider() {
@@ -272,8 +289,9 @@ public class MainActivity extends Activity {
             showStatus("Pause watching before switching chatbots.");
             return;
         }
-        String[] providers = {PROVIDER_DEEPSEEK, PROVIDER_CLAUDE};
-        int selected = PROVIDER_CLAUDE.equals(selectedProvider) ? 1 : 0;
+        String[] providers = {PROVIDER_DEEPSEEK, PROVIDER_CLAUDE, PROVIDER_QWEN};
+        int selected = PROVIDER_CLAUDE.equals(selectedProvider) ? 1
+                : PROVIDER_QWEN.equals(selectedProvider) ? 2 : 0;
         new AlertDialog.Builder(this)
             .setTitle("Choose chatbot")
             .setSingleChoiceItems(providers, selected, (dialog, which) -> {
@@ -281,7 +299,7 @@ public class MainActivity extends Activity {
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("chatbot_provider", selectedProvider).apply();
                 providerButton.setText("Chatbot: " + selectedProvider);
                 if (web != null) { pageReady = false; web.loadUrl(providerUrl()); }
-                showStatus("Opening " + selectedProvider + ". Sign in, then tap Start watching.");
+                showStatus(signInHint());
                 dialog.dismiss();
             })
             .setNegativeButton("Cancel", null)
@@ -428,7 +446,7 @@ public class MainActivity extends Activity {
             "const p=" + JSONObject.quote(job.prompt) + ";" +
             "if(e.isContentEditable){e.focus();e.textContent=p;}else{const s=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value')?.set;s?s.call(e,p):e.value=p;}" +
             "e.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:p}));e.dispatchEvent(new Event('change',{bubbles:true}));" +
-            "const userSel='[data-message-role=user],[data-message-author-role=user],[data-role=user],[data-testid=user-message],[class*=user-message]';" +
+            "const userSel='[data-message-role=user],[data-message-author-role=user],[data-role=user],[data-testid=user-message],[class*=user-message],.chat-user';" +
             "const count=[...document.querySelectorAll(userSel)].filter(visible).length;" +
             "return 'FILLED:'+count;})()";
         web.evaluateJavascript(script, value -> {
@@ -487,7 +505,7 @@ public class MainActivity extends Activity {
         String script = "(() => {const v=e=>!!(e&&e.getClientRects().length);" +
             "const e=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(v).slice(-1)[0];" +
             "const t=e?(e.isContentEditable?(e.innerText||e.textContent||''):(e.value||'')):'';" +
-            "const userSel='[data-message-role=user],[data-message-author-role=user],[data-role=user],[data-testid=user-message],[class*=user-message]';" +
+            "const userSel='[data-message-role=user],[data-message-author-role=user],[data-role=user],[data-testid=user-message],[class*=user-message],.chat-user';" +
             "const count=[...document.querySelectorAll(userSel)].filter(v).length;" +
             "return JSON.stringify({cleared:!t.trim(),count});})()";
         web.evaluateJavascript(script, value -> {
@@ -589,13 +607,13 @@ public class MainActivity extends Activity {
     }
 
     private String readAssistantScript() {
-        return "(() => {const ss=['[data-message-role=assistant]','[data-message-author-role=assistant]','[data-role=assistant]','[data-testid=chat-message]','.font-claude-response','.ds-markdown','[class*=markdown]'];" +
+        return "(() => {const ss=['[data-message-role=assistant]','[data-message-author-role=assistant]','[data-role=assistant]','[data-testid=chat-message]','.font-claude-response','.ds-markdown','.chat-assistant #response-content-container','.chat-assistant','[class*=markdown]'];" +
             "let a=[];for(const s of ss){a=[...document.querySelectorAll(s)].filter(e=>e.getClientRects().length).map(e=>e.innerText||'').filter(t=>t.trim());if(a.length)break;}" +
             "return JSON.stringify(a.length?a[a.length-1]:'');})()";
     }
 
     private String readStateScript(boolean code) {
-        return "(() => {const ss=['[data-message-role=assistant]','[data-message-author-role=assistant]','[data-role=assistant]','[data-testid=chat-message]','.font-claude-response','.ds-markdown','[class*=markdown]'];" +
+        return "(() => {const ss=['[data-message-role=assistant]','[data-message-author-role=assistant]','[data-role=assistant]','[data-testid=chat-message]','.font-claude-response','.ds-markdown','.chat-assistant #response-content-container','.chat-assistant','[class*=markdown]'];" +
             "let a=[];for(const s of ss){a=[...document.querySelectorAll(s)].filter(e=>e.getClientRects().length).filter(e=>(e.innerText||'').trim());if(a.length)break;}" +
             "const message=a.length?a[a.length-1]:null;const rendered=message?(message.innerText||''):'';let answer=rendered,complete=false;" +
             (code ? PATCH_COMPLETENESS_SCRIPT +
