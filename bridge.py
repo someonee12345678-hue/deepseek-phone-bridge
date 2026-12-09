@@ -31,8 +31,9 @@ from job_protocol import (
 
 
 PROTOCOL = "DEEPSEEK-PHONE-BRIDGE/1"
-TEXT_TITLE_PREFIXES = ("[DeepSeek]", "[Claude]", GENERIC_TEXT_TITLE_PREFIX.rstrip())
-CODE_TITLE_PREFIXES = ("[DeepSeek-Code]", "[Claude-Code]", GENERIC_CODE_TITLE_PREFIX.rstrip())
+TEXT_TITLE_PREFIXES = ("[DeepSeek]", "[Claude]", "[Qwen]", GENERIC_TEXT_TITLE_PREFIX.rstrip())
+CODE_TITLE_PREFIXES = ("[DeepSeek-Code]", "[Claude-Code]", "[Qwen-Code]",
+                       GENERIC_CODE_TITLE_PREFIX.rstrip())
 MAX_COMMENT_BYTES = 60_000
 TARGET_OWNER = "someonee12345678-hue"
 TARGET_NAMES = {"apccs", "uclrcde", "omniguide", "corolla-obd"}
@@ -685,7 +686,8 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     if not issue_author_has_write_access(repo, author, owner):
         print(f"Issue #{number}: refused; author lacks write access to the bridge queue.")
         return
-    routed = title.startswith("[DeepSeek-Code]") or generic_code
+    # Qwen code requests use the same managed checkouts as DeepSeek (9 Dec 2026).
+    routed = title.startswith(("[DeepSeek-Code]", "[Qwen-Code]")) or generic_code
     if code_mode and not routed and code_repo is None:
         print(f"Issue #{number}: code mode needs --code-repo; no prompt was dispatched.")
         return
@@ -752,7 +754,8 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
             "Do not include prose, shell commands, or anything outside the diff block."
         )
     provider = (generic_data["provider"] if generic_data is not None else
-                "Claude" if title.startswith(("[Claude]", "[Claude-Code]")) else "DeepSeek")
+                "Claude" if title.startswith(("[Claude]", "[Claude-Code]")) else
+                "Qwen" if title.startswith(("[Qwen]", "[Qwen-Code]")) else "DeepSeek")
     prompt = f"PHONE-CHAT-PROVIDER: {provider}\n\n" + prompt
     expected = prompt.rstrip() + "\n"
     input_path = input_dir / input_name
@@ -977,9 +980,9 @@ def main() -> int:
                         help="optional separate reply folder; defaults to --input")
     parser.add_argument("--state", type=Path, default=Path.home() / ".deepseek_phone_bridge_state.json")
     parser.add_argument("--code-repo", type=Path, default=None,
-                        help="local clean GitHub checkout used only for [DeepSeek-Code] or [Claude-Code] issues")
+                        help="local clean GitHub checkout used only for [Claude-Code] issues")
     parser.add_argument("--checkouts", type=Path, default=Path.home() / ".phone-bridge-checkouts",
-                        help="parent directory for automatically managed DeepSeek target clones")
+                        help="parent directory for automatically managed DeepSeek and Qwen target clones")
     parser.add_argument("--poll", type=int, default=POLL_SECONDS_DEFAULT)
     parser.add_argument("--enable-apk-build", action="store_true",
                         help="allow owner APK requests for the Git revision loaded at startup")
@@ -1003,7 +1006,7 @@ def main() -> int:
     try:
         identity = verify_private_repo(args.repo, args.owner)
         print(f"Authenticated as {identity}; private repo verified: {args.repo}.")
-        print("Chat issues return replies; [DeepSeek-Code] and [Claude-Code] issues apply validated diff data and open draft PRs. No chatbot commands are executed.")
+        print("Chat issues return replies; [DeepSeek-Code], [Qwen-Code] and [Claude-Code] issues apply validated diff data and open draft PRs. No chatbot commands are executed.")
         source = Path(__file__).resolve().parent
         approved_head = verify_source(source) if args.enable_apk_build else None
         args.state.parent.mkdir(parents=True, exist_ok=True)

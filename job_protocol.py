@@ -13,7 +13,7 @@ from typing import Any
 PROTOCOL = "UNIVERSAL-BUILDER-JOB/1"
 TEXT_TITLE_PREFIX = "[Builder-Text] "
 CODE_TITLE_PREFIX = "[Builder-Code] "
-ALLOWED_PROVIDERS = {"claude": "Claude", "deepseek": "DeepSeek"}
+ALLOWED_PROVIDERS = {"claude": "Claude", "deepseek": "DeepSeek", "qwen": "Qwen"}
 TARGET_OWNER = "someonee12345678-hue"
 TARGET_NAMES = {"apccs", "uclrcde", "omniguide", "corolla-obd"}
 MAX_FILES = 32
