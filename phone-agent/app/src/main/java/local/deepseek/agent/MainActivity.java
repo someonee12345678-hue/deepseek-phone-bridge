@@ -49,7 +49,59 @@ public class MainActivity extends Activity {
     private static final String PREFS = "agent_state";
     private static final String PROVIDER_DEEPSEEK = "DeepSeek";
     private static final long SEND_BUTTON_POLL_MS = 250;
+    // Qwen Studio (chat.qwen.ai) markup, from a published automation run (9 Dec 2026): the composer is
+    // textarea.message-input-textarea and the send button .message-input-right-button-send, which only
+    // appears once the page has registered text. Without these the generic guess clicked the wrong button
+    // and Qwen probes #84-#88 were held with "it was not sent".
+    private static final String COMPOSER_JS =
+        "const visible=e=>!!(e&&e.getClientRects().length);" +
+        "const pref=[...document.querySelectorAll('textarea.message-input-textarea')].filter(visible);" +
+        "const els=pref.length?pref:[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(visible);" +
+        "const e=els[els.length-1]; if(!e) return 'NO_COMPOSER';";
+    private static final String KNOWN_SEND_SELECTOR = ".message-input-right-button-send,#send-message-button";
+    // Before every Qwen job the app checks which model the new chat opened with (Micah, 9 Dec 13:43:
+    // "Qwen4 keeps changing to lower model on its own"). It takes the newest text model the account lists
+    // in /api/models (highest Qwen version, Max first, so Qwen4-Max when offered), switches to it in
+    // Qwen's model menu if the chat shows another one, and holds the job rather than let a weaker model
+    // answer. If no model name can be read at all, it sends anyway instead of blocking every job.
+    private static final String QWEN_MODEL_SCRIPT = "(() => {" +
+        "const vis=e=>!!(e&&e.getClientRects().length);" +
+        "if(window.__pbModels===undefined){window.__pbModels='pending';" +
+        "fetch('/api/models',{credentials:'include'}).then(r=>r.json()).then(j=>{" +
+        "const d=Array.isArray(j)?j:((j&&(j.data||j.models))||[]);" +
+        "window.__pbModels=d.map(m=>({id:String(m.id||''),name:String(m.name||m.id||'')})).filter(m=>m.name);" +
+        "}).catch(()=>{window.__pbModels='error';});}" +
+        "if(window.__pbModels==='pending') return JSON.stringify({wait:true});" +
+        "const list=Array.isArray(window.__pbModels)?window.__pbModels:[];" +
+        "const norm=t=>(t||'').replace(/\\s+/g,' ').trim().toLowerCase();" +
+        "const ver=m=>{const x=(m.name+' '+m.id).match(/qwen[\\s-]*(\\d+(?:\\.\\d+)?)/i);return x?parseFloat(x[1]):0;};" +
+        "const best=list.filter(m=>!/image|video|\\bvl\\b|omni|audio|tts|asr|realtime/i.test(m.name+' '+m.id))" +
+        ".sort((a,b)=>(ver(b)-ver(a))||((/max/i.test(b.name)?1:0)-(/max/i.test(a.name)?1:0))||(a.name.length-b.name.length));" +
+        "const target=best.length?best[0].name:'';" +
+        "const shown=[...document.querySelectorAll('button,[role=button],[role=combobox],span,div,p')]" +
+        ".filter(e=>vis(e)&&e.children.length<=3).map(e=>norm(e.innerText)).filter(t=>t&&t.length<40);" +
+        "const named=shown.map(t=>list.find(m=>norm(m.name)===t)).find(Boolean);" +
+        "let current=named?named.name:'';" +
+        "if(!current) current=shown.find(t=>/^qwen[\\w .-]*$/i.test(t)&&t.length<30)||'';" +
+        "const toast=[...document.querySelectorAll('[role=alert],[class*=toast],[class*=notice],[class*=notification]')]" +
+        ".filter(vis).map(e=>(e.innerText||'').replace(/\\s+/g,' ').trim()).filter(Boolean)[0]||'';" +
+        "const ok=target?norm(current)===norm(target):shown.some(t=>/^qwen[\\s-]*4/i.test(t));" +
+        "return JSON.stringify({wait:false,target:target||'a Qwen4 model',current,ok,checkable:!!(target&&current)," +
+        "canPick:!!(target&&current),toast:toast.slice(0,150),listed:list.length});})()";
+    private static final String DIAGNOSTIC_SCRIPT = "(() => {" +
+        "const vis=e=>!!(e&&e.getClientRects().length);" +
+        "const c=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(vis).slice(-1)[0];" +
+        "const cls=e=>(e.tagName||'').toLowerCase()+'.'+String((e.getAttribute&&e.getAttribute('class'))||'').trim().split(/\\s+/).slice(0,2).join('.');" +
+        "const r=c?c.getBoundingClientRect():null;" +
+        "const b=[...document.querySelectorAll('button,[role=button],[class*=send]')]" +
+        ".filter(e=>vis(e)&&(!r||e.getBoundingClientRect().top>=r.top-40)).slice(-6).map(cls);" +
+        "const t=[...document.querySelectorAll('[role=alert],[role=dialog],[class*=toast],[class*=modal]')]" +
+        ".filter(vis).map(e=>(e.innerText||'').replace(/\\s+/g,' ').trim()).filter(Boolean)[0]||'';" +
+        "return ('composer='+(c?cls(c):'none')+' chars='+(c?(c.value||c.innerText||'').length:0)" +
+        "+' buttons='+b.join(',')+(t?' popup='+t:'')).slice(0,350);})()";
     private static final long SEND_BUTTON_TIMEOUT_MS = 10000;
+    private static final long QWEN_REFILL_AFTER_MS = 3000;
+    private static final long QWEN_MODEL_LIST_TIMEOUT_MS = 8000;
     private static final long SUBMIT_VERIFY_POLL_MS = 500;
     private static final long SUBMIT_VERIFY_TIMEOUT_MS = 10000;
     private static final long FALLBACK_VERIFY_TIMEOUT_MS = 6000;
@@ -479,6 +531,7 @@ public class MainActivity extends Activity {
         int responseTicks = 0;
         int userMessagesBeforeSend = 0;
         int sendStrategy = 0;
+        boolean refilled = false;
         String lastStatus = "";
         final Handler handler = new Handler();
 
@@ -522,7 +575,7 @@ public class MainActivity extends Activity {
         String signInHint() {
             if (PROVIDER_QWEN.equals(provider)) {
                 return "Opening Qwen. Sign in with email (Google sign-in doesn't work inside apps), "
-                        + "pick Qwen4-Max in Qwen's model menu, then tap Start watching.";
+                        + "then tap Start watching. Before each job the app switches Qwen to its best Qwen4 model by itself.";
             }
             return "Opening " + provider + ". Sign in, then tap Start watching.";
         }
@@ -620,7 +673,7 @@ public class MainActivity extends Activity {
             if (currentUrl == null || !currentUrl.startsWith(providerUrl())) {
                 status("Open " + provider + " and sign in before starting a request."); return;
             }
-            busy = true; active = job; stableTicks = 0; responseTicks = 0; lastCandidate = ""; userMessagesBeforeSend = 0; sendStrategy = 0;
+            busy = true; active = job; stableTicks = 0; responseTicks = 0; lastCandidate = ""; userMessagesBeforeSend = 0; sendStrategy = 0; refilled = false;
             if (!getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                     .putString("state_" + job.hash, "processing").commit()) {
                 busy = false;
@@ -650,17 +703,19 @@ public class MainActivity extends Activity {
             web.evaluateJavascript(readAssistantScript(), value -> {
                 if (active != job || !busy) return;
                 baseline = parseString(value);
-                submitJob(job);
+                if (PROVIDER_QWEN.equals(provider)) {
+                    ensureQwenModel(job, 0, System.currentTimeMillis() + QWEN_MODEL_LIST_TIMEOUT_MS);
+                } else {
+                    submitJob(job);
+                }
             });
         }
 
         void submitJob(WatchService.Job job) {
             String script = "(() => {" +
-                "const visible=e=>!!(e&&e.getClientRects().length);" +
-                "const els=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(visible);" +
-                "const e=els[els.length-1]; if(!e) return 'NO_COMPOSER';" +
+                COMPOSER_JS +
                 "const p=" + JSONObject.quote(job.prompt) + ";" +
-                "if(e.isContentEditable){e.focus();e.textContent=p;}else{const s=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value')?.set;s?s.call(e,p):e.value=p;}" +
+                "if(e.isContentEditable){e.focus();document.execCommand('selectAll',false,null);if(!document.execCommand('insertText',false,p))e.textContent=p;}else{const s=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value')?.set;s?s.call(e,p):e.value=p;}" +
                 "e.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:p}));e.dispatchEvent(new Event('change',{bubbles:true}));" +
                 "const userSel='[data-message-role=user],[data-message-author-role=user],[data-role=user],[data-testid=user-message],[class*=user-message],.chat-user';" +
                 "const count=[...document.querySelectorAll(userSel)].filter(visible).length;" +
@@ -680,9 +735,12 @@ public class MainActivity extends Activity {
         void waitForSendButton(WatchService.Job job, long deadline) {
             if (active != job || !busy) return;
             String script = "(() => {" +
-                "const visible=e=>!!(e&&e.getClientRects().length);" +
-                "const els=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(visible);" +
-                "const e=els[els.length-1]; if(!e) return 'NO_COMPOSER';" +
+                COMPOSER_JS +
+                "const known=[...document.querySelectorAll('" + KNOWN_SEND_SELECTOR + "')].filter(visible);" +
+                "if(known.length){const k=known[known.length-1];const b=k.matches('button')?k:(k.querySelector('button')||k);" +
+                "if(b.disabled||b.getAttribute('aria-disabled')==='true'||/disabled/i.test(String(k.getAttribute('class')||'')+' '+String(b.getAttribute('class')||''))) return 'SEND_DISABLED';" +
+                "if(b.focus)b.focus();b.click();return 'CLICKED_SEND:known send button';}" +
+                (PROVIDER_QWEN.equals(provider) ? "return 'NO_KNOWN_SEND';" : "") +
                 "const composer=e.getBoundingClientRect();" +
                 "const skip=x=>{const t=((x.getAttribute('aria-label')||'')+' '+(x.title||'')+' '+(x.innerText||'')+' '+(x.getAttribute('data-testid')||'')).toLowerCase();return /attach|upload|file|paperclip|mic|voice|audio|record|deepthink|deep think|search|think|plus/.test(t)||!!x.querySelector('input[type=file]');};" +
                 "const all=[...document.querySelectorAll('button,[role=button],[tabindex=\"0\"]')].filter(x=>visible(x)&&!skip(x));" +
@@ -701,8 +759,15 @@ public class MainActivity extends Activity {
                     String desc = result.contains(":") ? result.substring(result.indexOf(':') + 1) : "send control";
                     status("Clicked " + desc + "; checking that " + provider + " accepted it…");
                     verifySubmission(job, System.currentTimeMillis() + SUBMIT_VERIFY_TIMEOUT_MS);
+                } else if ((result.contains("NO_KNOWN_SEND")
+                        || (PROVIDER_QWEN.equals(provider) && result.contains("SEND_DISABLED"))) && !refilled
+                        && System.currentTimeMillis() >= deadline - SEND_BUTTON_TIMEOUT_MS + QWEN_REFILL_AFTER_MS) {
+                    // Qwen shows its send button only after the page registers text; type it in instead.
+                    refilled = true;
+                    refillByTyping(job, deadline);
                 } else if (System.currentTimeMillis() >= deadline) {
-                    holdForRetry(job, "Prompt filled, but " + provider + "'s send button never became enabled; not sent.");
+                    holdWithDiagnostics(job, "Prompt filled, but " + provider + "'s send button never "
+                            + (result.contains("NO_KNOWN_SEND") ? "appeared" : "became enabled") + "; not sent.");
                 } else {
                     handler.postDelayed(() -> waitForSendButton(job, deadline), SEND_BUTTON_POLL_MS);
                 }
@@ -712,7 +777,8 @@ public class MainActivity extends Activity {
         void verifySubmission(WatchService.Job job, long deadline) {
             if (active != job || !busy) return;
             String script = "(() => {const v=e=>!!(e&&e.getClientRects().length);" +
-                "const e=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(v).slice(-1)[0];" +
+                "const pe=[...document.querySelectorAll('textarea.message-input-textarea')].filter(v);" +
+                "const e=(pe.length?pe:[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(v)).slice(-1)[0];" +
                 "const t=e?(e.isContentEditable?(e.innerText||e.textContent||''):(e.value||'')):'';" +
                 "const userSel='[data-message-role=user],[data-message-author-role=user],[data-role=user],[data-testid=user-message],[class*=user-message],.chat-user';" +
                 "const count=[...document.querySelectorAll(userSel)].filter(v).length;" +
@@ -739,7 +805,7 @@ public class MainActivity extends Activity {
                         sendStrategy++;
                         trySubmitFallback(job);
                     } else {
-                        holdForRetry(job, provider + " still has the prompt in its box and no new user message appeared; it was not sent.");
+                        holdWithDiagnostics(job, provider + " still has the prompt in its box and no new user message appeared; it was not sent.");
                     }
                 } else {
                     handler.postDelayed(() -> verifySubmission(job, deadline), SUBMIT_VERIFY_POLL_MS);
@@ -806,15 +872,14 @@ public class MainActivity extends Activity {
         void trySubmitFallback(WatchService.Job job) {
             if (active != job || !busy) return;
             String script = "(() => {" +
-                "const visible=e=>!!(e&&e.getClientRects().length);" +
-                "const els=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(visible);" +
-                "const e=els[els.length-1]; if(!e) return 'NO_COMPOSER';" +
+                COMPOSER_JS +
                 "if(" + sendStrategy + "===1){e.focus();" +
                 "for(const t of ['keydown','keypress','keyup'])e.dispatchEvent(new KeyboardEvent(t,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));" +
                 "return 'ENTER';}" +
                 "const composer=e.getBoundingClientRect();" +
                 "const skip=x=>{const t=((x.getAttribute('aria-label')||'')+' '+(x.title||'')+' '+(x.innerText||'')+' '+(x.getAttribute('data-testid')||'')).toLowerCase();return /attach|upload|file|paperclip|mic|voice|audio|record|deepthink|deep think|search|think|plus/.test(t)||!!x.querySelector('input[type=file]');};" +
-                "const pool=[...document.querySelectorAll('button,[role=button],[tabindex=\"0\"]')].filter(x=>visible(x)&&!skip(x)&&x.getBoundingClientRect().top>=composer.top-4);" +
+                "const known=[...document.querySelectorAll('" + KNOWN_SEND_SELECTOR + "')].filter(visible);" +
+                "const pool=known.length?known.slice(-1):[...document.querySelectorAll('button,[role=button],[tabindex=\"0\"]')].filter(x=>visible(x)&&!skip(x)&&x.getBoundingClientRect().top>=composer.top-4);" +
                 "if(!pool.length) return 'NO_SEND_BUTTON';" +
                 "pool.sort((a,b)=>{const ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();return (rb.right-ra.right)||(rb.bottom-ra.bottom);});" +
                 "const r=pool[0].getBoundingClientRect();const x=r.left+r.width/2,y=r.top+r.height/2;" +
@@ -832,6 +897,88 @@ public class MainActivity extends Activity {
                 }
                 status("Send not accepted yet; trying " + (sendStrategy == 1 ? "the Enter key" : "a direct tap") + "…");
                 verifySubmission(job, System.currentTimeMillis() + FALLBACK_VERIFY_TIMEOUT_MS);
+            });
+        }
+
+        /**
+         * Qwen only: make sure the new chat runs the best Qwen4 model before anything is sent. If it opened
+         * with another model, open Qwen's model menu and pick it (twice at most); if that fails, hold the
+         * job so a weaker model never answers it, and say which model Qwen showed and any notice it gave.
+         */
+        void ensureQwenModel(WatchService.Job job, int attempt, long deadline) {
+            if (active != job || !busy || web == null) return;
+            web.evaluateJavascript(QWEN_MODEL_SCRIPT, value -> {
+                if (active != job || !busy || web == null) return;
+                JSONObject state;
+                try { state = new JSONObject(parseString(value)); } catch (Exception e) { state = new JSONObject(); }
+                if (state.optBoolean("wait", false) && System.currentTimeMillis() < deadline) {
+                    handler.postDelayed(() -> ensureQwenModel(job, attempt, deadline), 500);
+                    return;
+                }
+                String target = state.optString("target", "a Qwen4 model");
+                String current = state.optString("current", "");
+                String toast = state.optString("toast", "");
+                if (state.optBoolean("ok", false)) {
+                    status("Qwen model checked: " + target + ". Sending " + job.name + "…");
+                    submitJob(job);
+                    return;
+                }
+                if (!state.optBoolean("checkable", false)) {
+                    // No model list or no model name on screen: nothing to compare, so don't block the job.
+                    status("Couldn't read Qwen's model name; sending " + job.name + " anyway.");
+                    submitJob(job);
+                    return;
+                }
+                if (attempt < 2 && state.optBoolean("canPick", false)) {
+                    status("Qwen opened with " + current + "; switching to " + target + "…");
+                    web.evaluateJavascript(clickTextScript(current, true), opened ->
+                        handler.postDelayed(() -> {
+                            if (active != job || !busy || web == null) return;
+                            web.evaluateJavascript(clickTextScript(target, false), picked ->
+                                handler.postDelayed(() -> ensureQwenModel(job, attempt + 1,
+                                        System.currentTimeMillis() + QWEN_MODEL_LIST_TIMEOUT_MS), 1500));
+                        }, 900));
+                    return;
+                }
+                String shown = current.isEmpty() ? "no model name we could read" : current;
+                holdForRetry(job, "Qwen shows " + shown + ", not " + target + "; not sent, so a weaker model "
+                        + "never answers." + (toast.isEmpty() ? "" : " Qwen says: " + toast));
+            });
+        }
+
+        /** A click on the visible element whose whole text is {@code text} (Qwen's model menu). */
+        String clickTextScript(String text, boolean opener) {
+            return "(() => {const vis=e=>!!(e&&e.getClientRects().length);" +
+                "const norm=t=>(t||'').replace(/\\s+/g,' ').trim().toLowerCase();const want=norm(" + JSONObject.quote(text) + ");" +
+                "const hits=[...document.querySelectorAll('button,[role=button],[role=combobox],[role=option],[role=menuitem],li,span,div,p')]" +
+                ".filter(e=>vis(e)&&e.children.length<=3&&norm(e.innerText)===want);if(!hits.length) return 'NOT_FOUND';" +
+                "const h=hits[" + (opener ? "0" : "hits.length-1") + "];" +
+                "const t=h.closest('" + (opener ? "button,[role=button],[role=combobox],[class*=select],[class*=model]"
+                        : "[role=option],[role=menuitem],li,button,[class*=item]") + "')||h;" +
+                "const r=t.getBoundingClientRect();const o={bubbles:true,cancelable:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2,view:window};" +
+                "t.dispatchEvent(new PointerEvent('pointerdown',o));t.dispatchEvent(new MouseEvent('mousedown',o));" +
+                "t.dispatchEvent(new PointerEvent('pointerup',o));t.dispatchEvent(new MouseEvent('mouseup',o));" +
+                "t.dispatchEvent(new MouseEvent('click',o));return 'CLICKED';})()";
+        }
+
+        /** Type the prompt in through the editor, so pages that ignore a set value register it. */
+        void refillByTyping(WatchService.Job job, long deadline) {
+            if (active != job || !busy || web == null) return;
+            String script = "(() => {" + COMPOSER_JS +
+                "e.focus();if(e.isContentEditable){document.execCommand('selectAll',false,null);}else{e.select();}" +
+                "return document.execCommand('insertText',false," + JSONObject.quote(job.prompt) + ")?'TYPED':'TYPE_FAILED';})()";
+            status("Typing the prompt into " + provider + " so its send button appears…");
+            web.evaluateJavascript(script, value ->
+                handler.postDelayed(() -> waitForSendButton(job, deadline + QWEN_REFILL_AFTER_MS), SEND_BUTTON_POLL_MS));
+        }
+
+        /** Hold with a short description of the page: element types and classes, and any notice Qwen shows. Never the prompt. */
+        void holdWithDiagnostics(WatchService.Job job, String reason) {
+            if (web == null || !PROVIDER_QWEN.equals(provider)) { holdForRetry(job, reason); return; }
+            web.evaluateJavascript(DIAGNOSTIC_SCRIPT, value -> {
+                if (active != job) return;
+                String page = parseString(value);
+                holdForRetry(job, reason + (page.isEmpty() ? "" : " Page: " + page));
             });
         }
 
