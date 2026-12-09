@@ -43,13 +43,6 @@ import java.util.Set;
 
 public class MainActivity extends Activity {
     private static final int PICK_FOLDER = 1;
-    private boolean pageReady;
-    // Page watchdog (6 Dec 2026): a network drop left the chatbot page blank and the watcher stuck on
-    // "Restoring…" until someone tapped. Now the page reloads by itself and the watcher starts anyway.
-    private long pageNotReadySince = 0;
-    private long lastPageLoadAt = 0;
-    private int pageRetries = 0;
-    private String lastPageError = "";
     private static final long PAGE_RETRY_BASE_MS = 15_000L;
     private static final long PAGE_RETRY_MAX_MS = 120_000L;
     private boolean destroyed;
@@ -71,10 +64,29 @@ public class MainActivity extends Activity {
     // Qwen (Alibaba) web chat, added 9 Dec 2026 at Micah's request for Qwen4 coding work.
     // Google sign-in does not work inside an app's WebView, so the hint asks for email sign-in.
     private static final String PROVIDER_QWEN = "Qwen";
-    private final Handler handler = new Handler();
+    private static final String[] PROVIDERS = {PROVIDER_DEEPSEEK, PROVIDER_CLAUDE, PROVIDER_QWEN};
+    // Each request starts in a brand-new chat, so the reply read back can only be this request's answer
+    // (bridge #46, 4 Dec 2026: an old answer left in the open chat was posted as the reply).
+    private static final long FRESH_CHAT_SETTLE_MS = 2500;
+    private static final long FRESH_CHAT_TIMEOUT_MS = 30000;
+    // Bridge #49 (4 Dec): DeepSeek showed the finished answer, but a control matching "stop" never
+    // went away, so the app waited 12 minutes and timed out. If the answer text has not changed for
+    // about 30 seconds, treat it as finished even when such a control is still on the page.
+    private static final int STEADY_ANSWER_TICKS = 25;
+
+    // Two chatbots at once (9 Dec 2026). Micah: "both programs run at same time ... toggle to switch
+    // ... the top feedback ... giving feedback for both". Each chatbot is a ChatSlot with its own page,
+    // request and status. They share one folder; the watcher hands each prompt to the slot named in
+    // its PHONE-CHAT-PROVIDER line. Both pages stay on screen (the toggle only resizes them), so
+    // Android keeps both running.
+    private final List<ChatSlot> slots = new ArrayList<>();
+    private LinearLayout webArea;
+    private Button secondButton;
+    private Button viewButton;
+    private int viewMode = 0; // 0 = both shown; 1 = first chatbot large; 2 = second chatbot large
     private final Set<String> completed = new HashSet<>();
-    private WebView web;
     private TextView status;
+    private String generalStatus = "";
     // Red / amber / green bar at the top: is the Termux worker alive, can it reach GitHub, is anything stuck?
     private TextView health;
     // "Install update" button (6 Dec 2026): shown when the worker has left a newer build in the shared folder.
@@ -94,36 +106,27 @@ public class MainActivity extends Activity {
     private static final long HEALTH_REFRESH_MS = 5000;
     private Button runButton;
     private Button providerButton;
-    private String selectedProvider = PROVIDER_DEEPSEEK;
     private Uri inputTree;
     private Uri outputTree;
     private boolean running = false;
-    private boolean busy = false;
-    private WatchService.Job active;
-    private String baseline = "";
-    private String lastCandidate = "";
-    private int stableTicks = 0;
-    private int responseTicks = 0;
-    private int userMessagesBeforeSend = 0;
-    private int sendStrategy = 0;
-    // Each request starts in a brand-new chat, so the reply read back can only be this request's answer
-    // (bridge #46, 4 Dec 2026: an old answer left in the open chat was posted as the reply).
-    private WatchService.Job pendingFresh;
-    private static final long FRESH_CHAT_SETTLE_MS = 2500;
-    private static final long FRESH_CHAT_TIMEOUT_MS = 30000;
-    // Bridge #49 (4 Dec): DeepSeek showed the finished answer, but a control matching "stop" never
-    // went away, so the app waited 12 minutes and timed out. If the answer text has not changed for
-    // about 30 seconds, treat it as finished even when such a control is still on the page.
-    private static final int STEADY_ANSWER_TICKS = 25;
     private boolean resumeAfterPageLoad = false;
+
+    private static boolean isProvider(String provider) {
+        for (String known : PROVIDERS) if (known.equals(provider)) return true;
+        return false;
+    }
+
+    /** The chatbots the watcher serves, first chatbot first: "DeepSeek" or "DeepSeek,Qwen". */
+    static String activeProviders(SharedPreferences prefs) {
+        String first = prefs.getString("chatbot_provider", PROVIDER_DEEPSEEK);
+        if (!isProvider(first)) first = PROVIDER_DEEPSEEK;
+        String second = prefs.getString("chatbot_provider_2", "");
+        return !isProvider(second) || second.equals(first) ? first : first + "," + second;
+    }
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        selectedProvider = prefs.getString("chatbot_provider", PROVIDER_DEEPSEEK);
-        if (!PROVIDER_CLAUDE.equals(selectedProvider) && !PROVIDER_QWEN.equals(selectedProvider)) {
-            selectedProvider = PROVIDER_DEEPSEEK;
-        }
         String shared = prefs.getString("shared_tree", null);
         if (shared != null) {
             inputTree = Uri.parse(shared);
@@ -133,17 +136,43 @@ public class MainActivity extends Activity {
         resumeAfterPageLoad = prefs.getBoolean("watching", false) && inputTree != null;
         WatchService.attach(this);
         buildUi();
+        for (String provider : activeProviders(prefs).split(",")) {
+            ChatSlot slot = new ChatSlot(provider);
+            slots.add(slot);
+            slot.install(-1);
+        }
+        applyViewMode();
+        updateButtons();
         healthHandler.post(healthTick);
-        web.loadUrl(providerUrl());
-        lastPageLoadAt = System.currentTimeMillis();
+        for (ChatSlot slot : slots) slot.load();
+        boolean restoring = resumeAfterPageLoad;
         if (resumeAfterPageLoad) {
-            // Start watching at once: requests simply wait until the page is ready (canAcceptJob).
+            // Start watching at once: requests simply wait until a page is ready (canAcceptJob).
             resumeAfterPageLoad = false;
             startWatching(true);
         }
-        showStatus(resumeAfterPageLoad
-                ? "Restoring the saved watcher state…"
-                : "Sign in to " + selectedProvider + " in this app. Choose one shared folder for prompts and replies, then tap Start.");
+        if (!restoring) {
+            showStatus("Sign in to " + chatbotNames() + " in this app. Choose one shared folder for prompts and replies, then tap Start.");
+        }
+    }
+
+    private String chatbotNames() {
+        StringBuilder names = new StringBuilder();
+        for (ChatSlot slot : slots) {
+            if (names.length() > 0) names.append(" and ");
+            names.append(slot.provider);
+        }
+        return names.toString();
+    }
+
+    private ChatSlot slotFor(String provider) {
+        for (ChatSlot slot : slots) if (slot.provider.equals(provider)) return slot;
+        return null;
+    }
+
+    private boolean anyBusy() {
+        for (ChatSlot slot : slots) if (slot.busy) return true;
+        return false;
     }
 
     private void buildUi() {
@@ -160,8 +189,16 @@ public class MainActivity extends Activity {
         });
         LinearLayout controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.VERTICAL);
-        providerButton = new Button(this); providerButton.setText("Chatbot: " + selectedProvider);
+        providerButton = new Button(this);
         providerButton.setOnClickListener(v -> chooseProvider());
+        secondButton = new Button(this);
+        secondButton.setOnClickListener(v -> chooseSecond());
+        viewButton = new Button(this);
+        viewButton.setOnClickListener(v -> {
+            viewMode = (viewMode + 1) % (slots.size() + 1);
+            applyViewMode();
+            updateButtons();
+        });
         Button folder = new Button(this); folder.setText("Choose prompts + replies folder");
         folder.setOnClickListener(v -> pickTree(PICK_FOLDER));
         Button retry = new Button(this); retry.setText("Retry held request(s)");
@@ -196,110 +233,103 @@ public class MainActivity extends Activity {
                 Uri.parse("package:" + getPackageName()))));
         controls.addView(health);
         controls.addView(updateButton);
+        controls.addView(viewButton);
         controls.addView(reopen);
-        controls.addView(providerButton); controls.addView(folder); controls.addView(runButton); controls.addView(retry); controls.addView(status);
+        controls.addView(providerButton); controls.addView(secondButton);
+        controls.addView(folder); controls.addView(runButton); controls.addView(retry); controls.addView(status);
         controls.addView(shellToggle); controls.addView(allowedButton); controls.addView(accessLogView);
         ScrollView scroller = new ScrollView(this); scroller.addView(controls);
         root.addView(scroller, new LinearLayout.LayoutParams(-1, -2));
-        installWebView(root);
+        webArea = new LinearLayout(this);
+        webArea.setOrientation(LinearLayout.VERTICAL);
+        root.addView(webArea, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
     }
 
-    private void installWebView(LinearLayout root) {
-        pageReady = false;
-        web = new WebView(this);
-        web.getSettings().setJavaScriptEnabled(true);
-        web.getSettings().setDomStorageEnabled(true);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
-        web.setWebChromeClient(new WebChromeClient());
-        web.setWebViewClient(new WebViewClient() {
-            @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                String scheme = request.getUrl().getScheme();
-                return scheme == null || !scheme.equalsIgnoreCase("https");
-            }
-            @Override public void onPageFinished(WebView view, String url) {
-                if (view != web || destroyed) return;
-                pageReady = url.startsWith(providerUrl());
-                if (pageReady) { pageRetries = 0; pageNotReadySince = 0; lastPageError = ""; }
-                if (pendingFresh != null && pageReady) {
-                    WatchService.Job fresh = pendingFresh;
-                    pendingFresh = null;
-                    handler.postDelayed(() -> startInFreshChat(fresh), FRESH_CHAT_SETTLE_MS);
-                    return;
-                }
-                showStatus(selectedProvider + " page loaded. Sign in here if needed.");
-                if (resumeAfterPageLoad) {
-                    resumeAfterPageLoad = false;
-                    if (!running) startWatching(true);
-                }
-            }
-            @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
-                if (view == web) lastPageLoadAt = System.currentTimeMillis();
-            }
-            @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (view != web || destroyed || request == null || !request.isForMainFrame()) return;
-                pageReady = false;
-                lastPageError = error == null || error.getDescription() == null ? "" : error.getDescription().toString();
-                showStatus(selectedProvider + " page did not load (" + lastPageError + "). Reloading by itself.");
-            }
-            @Override public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
-                if (view != web || destroyed) return true;
-                WatchService.recordStop(MainActivity.this, detail.didCrash()
-                        ? "WebView renderer crashed" : "Android reclaimed WebView renderer");
-                holdActive();
-                handler.removeCallbacksAndMessages(null);
-                root.removeView(view);
-                view.destroy();
-                web = null;
-                pageReady = false;
-                handler.postDelayed(() -> {
-                    if (destroyed) return;
-                    installWebView(root);
-                    web.loadUrl(providerUrl());
-                }, 1000);
-                showStatus("Reopening chatbot. Any interrupted request is sent again, in a new chat.");
-                return true;
-            }
-        });
-        root.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
-    }
-
-    private String newChatUrl() {
-        if (PROVIDER_CLAUDE.equals(selectedProvider)) return "https://claude.ai/new";
-        if (PROVIDER_QWEN.equals(selectedProvider)) return "https://chat.qwen.ai/";
-        return "https://chat.deepseek.com/";
-    }
-
-    private String providerUrl() {
-        if (PROVIDER_CLAUDE.equals(selectedProvider)) return "https://claude.ai/";
-        if (PROVIDER_QWEN.equals(selectedProvider)) return "https://chat.qwen.ai/";
-        return "https://chat.deepseek.com/";
-    }
-
-    private String signInHint() {
-        if (PROVIDER_QWEN.equals(selectedProvider)) {
-            return "Opening Qwen. Sign in with email (Google sign-in doesn't work inside apps), "
-                    + "pick Qwen4-Max in Qwen's model menu, then tap Start watching.";
+    /**
+     * The view toggle only changes sizes: "both" splits the screen; a single view gives one page the
+     * space and leaves the other one pixel high. Both stay attached and on screen, so neither page is
+     * paused while the other is in view.
+     */
+    private void applyViewMode() {
+        for (int i = 0; i < slots.size(); i++) {
+            WebView page = slots.get(i).web;
+            if (page == null) continue;
+            boolean large = viewMode == 0 || viewMode == i + 1 || slots.size() == 1;
+            page.setLayoutParams(large
+                    ? new LinearLayout.LayoutParams(-1, 0, 1)
+                    : new LinearLayout.LayoutParams(-1, 1, 0));
         }
-        return "Opening " + selectedProvider + ". Sign in, then tap Start watching.";
+    }
+
+    private void updateButtons() {
+        if (providerButton == null) return;
+        providerButton.setText("Chatbot: " + (slots.isEmpty() ? PROVIDER_DEEPSEEK : slots.get(0).provider));
+        secondButton.setText("Second chatbot (same time): " + (slots.size() > 1 ? slots.get(1).provider : "Off"));
+        viewButton.setVisibility(slots.size() > 1 ? View.VISIBLE : View.GONE);
+        if (slots.size() > 1) {
+            viewButton.setText("View: " + (viewMode == 0 ? "both" : slots.get(viewMode - 1).provider) + " (tap to switch)");
+        }
     }
 
     private void chooseProvider() {
-        if (running || busy) {
+        if (running || anyBusy()) {
             showStatus("Pause watching before switching chatbots.");
             return;
         }
-        String[] providers = {PROVIDER_DEEPSEEK, PROVIDER_CLAUDE, PROVIDER_QWEN};
-        int selected = PROVIDER_CLAUDE.equals(selectedProvider) ? 1
-                : PROVIDER_QWEN.equals(selectedProvider) ? 2 : 0;
+        ChatSlot first = slots.get(0);
+        int selected = 0;
+        for (int i = 0; i < PROVIDERS.length; i++) if (PROVIDERS[i].equals(first.provider)) selected = i;
         new AlertDialog.Builder(this)
             .setTitle("Choose chatbot")
-            .setSingleChoiceItems(providers, selected, (dialog, which) -> {
-                selectedProvider = providers[which];
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("chatbot_provider", selectedProvider).apply();
-                providerButton.setText("Chatbot: " + selectedProvider);
-                if (web != null) { pageReady = false; web.loadUrl(providerUrl()); }
-                showStatus(signInHint());
+            .setSingleChoiceItems(PROVIDERS, selected, (dialog, which) -> {
+                String chosen = PROVIDERS[which];
+                SharedPreferences.Editor edit = getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putString("chatbot_provider", chosen);
+                if (slots.size() > 1 && slots.get(1).provider.equals(chosen)) {
+                    // The same chatbot can't run twice: the second one switches off.
+                    edit.putString("chatbot_provider_2", "");
+                    slots.remove(1).destroy();
+                    viewMode = 0;
+                    applyViewMode();
+                }
+                edit.apply();
+                first.switchTo(chosen);
+                updateButtons();
+                dialog.dismiss();
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void chooseSecond() {
+        if (running || anyBusy()) {
+            showStatus("Pause watching before changing chatbots.");
+            return;
+        }
+        List<String> options = new ArrayList<>();
+        options.add("Off");
+        for (String provider : PROVIDERS) if (!provider.equals(slots.get(0).provider)) options.add(provider);
+        String current = slots.size() > 1 ? slots.get(1).provider : "Off";
+        String[] items = options.toArray(new String[0]);
+        int selected = Math.max(0, options.indexOf(current));
+        new AlertDialog.Builder(this)
+            .setTitle("Second chatbot (runs at the same time)")
+            .setSingleChoiceItems(items, selected, (dialog, which) -> {
+                String chosen = which == 0 ? "" : items[which];
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("chatbot_provider_2", chosen).apply();
+                while (slots.size() > 1) slots.remove(slots.size() - 1).destroy();
+                if (!chosen.isEmpty()) {
+                    ChatSlot second = new ChatSlot(chosen);
+                    slots.add(second);
+                    second.install(-1);
+                    second.load();
+                    second.status(second.signInHint());
+                }
+                viewMode = 0;
+                applyViewMode();
+                updateButtons();
+                refreshStatus();
                 dialog.dismiss();
             })
             .setNegativeButton("Cancel", null)
@@ -369,9 +399,8 @@ public class MainActivity extends Activity {
         String again = recovered == 0 ? "" : " " + recovered + " interrupted request(s) will be sent again, each in a new chat.";
         showStatus((restored
                 ? "Watcher restored."
-                : "Watching for .txt prompts. Keep " + selectedProvider + " signed in. Android will show a watcher notification.")
+                : "Watching for .txt prompts. Keep " + chatbotNames() + " signed in. Android will show a watcher notification.")
                 + again);
-
     }
 
     private void pauseWatching() {
@@ -386,111 +415,21 @@ public class MainActivity extends Activity {
         showStatus("Paused. Any request that was running is sent again, in a new chat, when watching restarts.");
     }
 
-    boolean canAcceptJob() { return running && pageReady && !busy; }
+    /** The watcher asks per chatbot: is that chatbot's page ready and free? */
+    boolean canAcceptJob(String provider) {
+        ChatSlot slot = slotFor(provider);
+        return running && slot != null && slot.canAccept();
+    }
+
+    boolean canAcceptAnyJob() {
+        if (!running) return false;
+        for (ChatSlot slot : slots) if (slot.canAccept()) return true;
+        return false;
+    }
+
     void acceptJob(WatchService.Job job) {
-        if (canAcceptJob()) beginJob(job);
-    }
-
-    private final Runnable replyTick = new Runnable() {
-        @Override public void run() {
-            if (!running || !busy || active == null) return;
-            checkReply();
-            handler.postDelayed(this, 1200);
-        }
-    };
-
-    private void beginJob(WatchService.Job job) {
-        String currentUrl = web.getUrl();
-        if (currentUrl == null || !currentUrl.startsWith(providerUrl())) {
-            showStatus("Open " + selectedProvider + " and sign in before starting a request."); return;
-        }
-        busy = true; active = job; stableTicks = 0; responseTicks = 0; lastCandidate = ""; userMessagesBeforeSend = 0; sendStrategy = 0;
-        if (!getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                .putString("state_" + job.hash, "processing").commit()) {
-            busy = false;
-            active = null;
-            WatchService.recordStop(this, "Processing stopped: could not persist request state");
-            showStatus("Could not save request state. Nothing was sent.");
-            return;
-        }
-        handler.removeCallbacks(replyTick);
-        showStatus("Opening a new " + selectedProvider + " chat for " + job.name + "…");
-        pendingFresh = job;
-        pageReady = false;
-        web.loadUrl(newChatUrl());
-        handler.postDelayed(() -> {
-            if (pendingFresh == job && active == job && busy) {
-                pendingFresh = null;
-                holdForRetry(job, "The new " + selectedProvider + " chat didn't open.");
-            }
-        }, FRESH_CHAT_TIMEOUT_MS);
-    }
-
-    private void startInFreshChat(WatchService.Job job) {
-        if (active != job || !busy || web == null) return;
-        handler.removeCallbacks(replyTick);
-        handler.postDelayed(replyTick, 1200);
-        showStatus("Sending: " + job.name);
-        web.evaluateJavascript(readAssistantScript(), value -> {
-            if (active != job || !busy) return;
-            baseline = parseString(value);
-            submitJob(job);
-        });
-    }
-
-    private void submitJob(WatchService.Job job) {
-        String script = "(() => {" +
-            "const visible=e=>!!(e&&e.getClientRects().length);" +
-            "const els=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(visible);" +
-            "const e=els[els.length-1]; if(!e) return 'NO_COMPOSER';" +
-            "const p=" + JSONObject.quote(job.prompt) + ";" +
-            "if(e.isContentEditable){e.focus();e.textContent=p;}else{const s=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value')?.set;s?s.call(e,p):e.value=p;}" +
-            "e.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:p}));e.dispatchEvent(new Event('change',{bubbles:true}));" +
-            "const userSel='[data-message-role=user],[data-message-author-role=user],[data-role=user],[data-testid=user-message],[class*=user-message],.chat-user';" +
-            "const count=[...document.querySelectorAll(userSel)].filter(visible).length;" +
-            "return 'FILLED:'+count;})()";
-        web.evaluateJavascript(script, value -> {
-            if (active != job || !busy) return;
-            String result = parseString(value);
-            if (result.contains("NO_COMPOSER")) {
-                holdForRetry(job, "Couldn't identify " + selectedProvider + "'s prompt box.");
-            } else {
-                userMessagesBeforeSend = parseUserCount(result);
-                waitForSendButton(job, System.currentTimeMillis() + SEND_BUTTON_TIMEOUT_MS);
-            }
-        });
-    }
-
-    private void waitForSendButton(WatchService.Job job, long deadline) {
-        if (active != job || !busy) return;
-        String script = "(() => {" +
-            "const visible=e=>!!(e&&e.getClientRects().length);" +
-            "const els=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(visible);" +
-            "const e=els[els.length-1]; if(!e) return 'NO_COMPOSER';" +
-            "const composer=e.getBoundingClientRect();" +
-            "const skip=x=>{const t=((x.getAttribute('aria-label')||'')+' '+(x.title||'')+' '+(x.innerText||'')+' '+(x.getAttribute('data-testid')||'')).toLowerCase();return /attach|upload|file|paperclip|mic|voice|audio|record|deepthink|deep think|search|think|plus/.test(t)||!!x.querySelector('input[type=file]');};" +
-            "const all=[...document.querySelectorAll('button,[role=button],[tabindex=\"0\"]')].filter(x=>visible(x)&&!skip(x));" +
-            "const pool=all.filter(x=>x.getBoundingClientRect().top>=composer.top-4); if(!pool.length) return 'NO_SEND_BUTTON';" +
-            "pool.sort((a,b)=>{const ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();return (rb.right-ra.right)||(rb.bottom-ra.bottom);});" +
-            "const send=pool[0];" +
-            "if(send.disabled||send.getAttribute('aria-disabled')==='true') return 'SEND_DISABLED';" +
-            "const desc=(send.getAttribute('aria-label')||send.title||send.innerText||send.getAttribute('data-testid')||'button').replace(/\\s+/g,' ').trim().slice(0,40);" +
-            "send.focus();send.click();return 'CLICKED_SEND:'+desc;})()";
-        web.evaluateJavascript(script, value -> {
-            if (active != job || !busy) return;
-            String result = parseString(value);
-            if (result.contains("NO_COMPOSER")) {
-                holdForRetry(job, "Couldn't identify " + selectedProvider + "'s prompt box.");
-            } else if (result.contains("CLICKED_SEND")) {
-                String desc = result.contains(":") ? result.substring(result.indexOf(':') + 1) : "send control";
-                showStatus("Clicked " + desc + "; checking that " + selectedProvider + " accepted it…");
-                verifySubmission(job, System.currentTimeMillis() + SUBMIT_VERIFY_TIMEOUT_MS);
-            } else if (System.currentTimeMillis() >= deadline) {
-                holdForRetry(job, "Prompt filled, but " + selectedProvider + "'s send button never became enabled; not sent.");
-            } else {
-                handler.postDelayed(() -> waitForSendButton(job, deadline), SEND_BUTTON_POLL_MS);
-            }
-        });
+        ChatSlot slot = slotFor(job.provider);
+        if (running && slot != null && slot.canAccept()) slot.beginJob(job);
     }
 
     private static int parseUserCount(String result) {
@@ -499,43 +438,453 @@ public class MainActivity extends Activity {
         try { return Integer.parseInt(result.substring(colon + 1).trim()); }
         catch (NumberFormatException e) { return 0; }
     }
+    /** One chatbot page and the request it is working on. */
+    private final class ChatSlot {
+        String provider;
+        WebView web;
+        boolean pageReady;
+        // Page watchdog (6 Dec 2026): a network drop left the chatbot page blank and the watcher stuck on
+        // "Restoring…" until someone tapped. Now the page reloads by itself and the watcher starts anyway.
+        long pageNotReadySince = 0;
+        long lastPageLoadAt = 0;
+        int pageRetries = 0;
+        String lastPageError = "";
+        boolean busy = false;
+        WatchService.Job active;
+        WatchService.Job pendingFresh;
+        String baseline = "";
+        String lastCandidate = "";
+        int stableTicks = 0;
+        int responseTicks = 0;
+        int userMessagesBeforeSend = 0;
+        int sendStrategy = 0;
+        String lastStatus = "";
+        final Handler handler = new Handler();
 
-    private void verifySubmission(WatchService.Job job, long deadline) {
-        if (active != job || !busy) return;
-        String script = "(() => {const v=e=>!!(e&&e.getClientRects().length);" +
-            "const e=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(v).slice(-1)[0];" +
-            "const t=e?(e.isContentEditable?(e.innerText||e.textContent||''):(e.value||'')):'';" +
-            "const userSel='[data-message-role=user],[data-message-author-role=user],[data-role=user],[data-testid=user-message],[class*=user-message],.chat-user';" +
-            "const count=[...document.querySelectorAll(userSel)].filter(v).length;" +
-            "return JSON.stringify({cleared:!t.trim(),count});})()";
-        web.evaluateJavascript(script, value -> {
-            if (active != job || !busy) return;
-            boolean cleared = false;
-            int count = userMessagesBeforeSend;
-            try {
-                JSONObject state = new JSONObject(parseString(value));
-                cleared = state.optBoolean("cleared", false);
-                count = state.optInt("count", userMessagesBeforeSend);
-            } catch (Exception ignored) {}
-            if (cleared || count > userMessagesBeforeSend) {
-                try {
-                    String base = job.name.replaceFirst("(?i)\\.txt$", "");
-                    writeAtomically(outputTree, base + "_" + job.hash.substring(0, 8) + ".sent", "sent\n");
-                } catch (Exception ignored) {
-                    // The poller can also confirm submission when it receives a reply.
-                }
-                showStatus("Request submitted. Waiting for " + selectedProvider + " to finish…");
-            } else if (System.currentTimeMillis() >= deadline) {
-                if (sendStrategy < 2) {
-                    sendStrategy++;
-                    trySubmitFallback(job);
-                } else {
-                    holdForRetry(job, selectedProvider + " still has the prompt in its box and no new user message appeared; it was not sent.");
-                }
-            } else {
-                handler.postDelayed(() -> verifySubmission(job, deadline), SUBMIT_VERIFY_POLL_MS);
+        ChatSlot(String provider) { this.provider = provider; }
+
+        private final Runnable replyTick = new Runnable() {
+            @Override public void run() {
+                if (!running || !busy || active == null) return;
+                checkReply();
+                handler.postDelayed(this, 1200);
             }
-        });
+        };
+
+        void status(String text) {
+            lastStatus = text == null ? "" : text;
+            generalStatus = "";
+            refreshStatus();
+        }
+
+        /** One line for the top bar: what this chatbot is doing now. */
+        String summary() {
+            if (busy && active != null) return "working on " + active.name;
+            if (web == null || !pageReady) return "page loading";
+            return running ? "ready, waiting for a prompt" : "ready (watching paused)";
+        }
+
+        boolean canAccept() { return pageReady && !busy && web != null; }
+
+        String newChatUrl() {
+            if (PROVIDER_CLAUDE.equals(provider)) return "https://claude.ai/new";
+            if (PROVIDER_QWEN.equals(provider)) return "https://chat.qwen.ai/";
+            return "https://chat.deepseek.com/";
+        }
+
+        String providerUrl() {
+            if (PROVIDER_CLAUDE.equals(provider)) return "https://claude.ai/";
+            if (PROVIDER_QWEN.equals(provider)) return "https://chat.qwen.ai/";
+            return "https://chat.deepseek.com/";
+        }
+
+        String signInHint() {
+            if (PROVIDER_QWEN.equals(provider)) {
+                return "Opening Qwen. Sign in with email (Google sign-in doesn't work inside apps), "
+                        + "pick Qwen4-Max in Qwen's model menu, then tap Start watching.";
+            }
+            return "Opening " + provider + ". Sign in, then tap Start watching.";
+        }
+
+        void load() {
+            if (web == null) return;
+            pageReady = false;
+            lastPageLoadAt = System.currentTimeMillis();
+            web.loadUrl(providerUrl());
+        }
+
+        void switchTo(String chosen) {
+            provider = chosen;
+            load();
+            status(signInHint());
+        }
+
+        void install(int index) {
+            pageReady = false;
+            web = new WebView(MainActivity.this);
+            web.getSettings().setJavaScriptEnabled(true);
+            web.getSettings().setDomStorageEnabled(true);
+            CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
+            web.setWebChromeClient(new WebChromeClient());
+            web.setWebViewClient(new WebViewClient() {
+                @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                    String scheme = request.getUrl().getScheme();
+                    return scheme == null || !scheme.equalsIgnoreCase("https");
+                }
+                @Override public void onPageFinished(WebView view, String url) {
+                    if (view != web || destroyed) return;
+                    pageReady = url.startsWith(providerUrl());
+                    if (pageReady) { pageRetries = 0; pageNotReadySince = 0; lastPageError = ""; }
+                    if (pendingFresh != null && pageReady) {
+                        WatchService.Job fresh = pendingFresh;
+                        pendingFresh = null;
+                        handler.postDelayed(() -> startInFreshChat(fresh), FRESH_CHAT_SETTLE_MS);
+                        return;
+                    }
+                    if (!busy) status(provider + " page loaded. Sign in here if needed.");
+                    if (resumeAfterPageLoad) {
+                        resumeAfterPageLoad = false;
+                        if (!running) startWatching(true);
+                    }
+                }
+                @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                    if (view == web) lastPageLoadAt = System.currentTimeMillis();
+                }
+                @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                    if (view != web || destroyed || request == null || !request.isForMainFrame()) return;
+                    pageReady = false;
+                    lastPageError = error == null || error.getDescription() == null ? "" : error.getDescription().toString();
+                    status(provider + " page did not load (" + lastPageError + "). Reloading by itself.");
+                }
+                @Override public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                    if (view != web || destroyed) return true;
+                    WatchService.recordStop(MainActivity.this, provider + ": " + (detail.didCrash()
+                            ? "WebView renderer crashed" : "Android reclaimed WebView renderer"));
+                    holdActive();
+                    handler.removeCallbacksAndMessages(null);
+                    int position = webArea.indexOfChild(view);
+                    webArea.removeView(view);
+                    view.destroy();
+                    web = null;
+                    pageReady = false;
+                    handler.postDelayed(() -> {
+                        if (destroyed || !slots.contains(ChatSlot.this)) return;
+                        install(position);
+                        applyViewMode();
+                        load();
+                    }, 1000);
+                    status("Reopening " + provider + ". Any interrupted request is sent again, in a new chat.");
+                    return true;
+                }
+            });
+            LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-1, 0, 1);
+            if (index >= 0 && index <= webArea.getChildCount()) webArea.addView(web, index, size);
+            else webArea.addView(web, size);
+        }
+
+        void destroy() {
+            holdActive();
+            handler.removeCallbacksAndMessages(null);
+            if (web != null) {
+                webArea.removeView(web);
+                web.stopLoading();
+                web.destroy();
+                web = null;
+            }
+            pageReady = false;
+        }
+
+        void beginJob(WatchService.Job job) {
+            String currentUrl = web.getUrl();
+            if (currentUrl == null || !currentUrl.startsWith(providerUrl())) {
+                status("Open " + provider + " and sign in before starting a request."); return;
+            }
+            busy = true; active = job; stableTicks = 0; responseTicks = 0; lastCandidate = ""; userMessagesBeforeSend = 0; sendStrategy = 0;
+            if (!getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString("state_" + job.hash, "processing").commit()) {
+                busy = false;
+                active = null;
+                WatchService.recordStop(MainActivity.this, "Processing stopped: could not persist request state");
+                status("Could not save request state. Nothing was sent.");
+                return;
+            }
+            handler.removeCallbacks(replyTick);
+            status("Opening a new " + provider + " chat for " + job.name + "…");
+            pendingFresh = job;
+            pageReady = false;
+            web.loadUrl(newChatUrl());
+            handler.postDelayed(() -> {
+                if (pendingFresh == job && active == job && busy) {
+                    pendingFresh = null;
+                    holdForRetry(job, "The new " + provider + " chat didn't open.");
+                }
+            }, FRESH_CHAT_TIMEOUT_MS);
+        }
+
+        void startInFreshChat(WatchService.Job job) {
+            if (active != job || !busy || web == null) return;
+            handler.removeCallbacks(replyTick);
+            handler.postDelayed(replyTick, 1200);
+            status("Sending: " + job.name);
+            web.evaluateJavascript(readAssistantScript(), value -> {
+                if (active != job || !busy) return;
+                baseline = parseString(value);
+                submitJob(job);
+            });
+        }
+
+        void submitJob(WatchService.Job job) {
+            String script = "(() => {" +
+                "const visible=e=>!!(e&&e.getClientRects().length);" +
+                "const els=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(visible);" +
+                "const e=els[els.length-1]; if(!e) return 'NO_COMPOSER';" +
+                "const p=" + JSONObject.quote(job.prompt) + ";" +
+                "if(e.isContentEditable){e.focus();e.textContent=p;}else{const s=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value')?.set;s?s.call(e,p):e.value=p;}" +
+                "e.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:p}));e.dispatchEvent(new Event('change',{bubbles:true}));" +
+                "const userSel='[data-message-role=user],[data-message-author-role=user],[data-role=user],[data-testid=user-message],[class*=user-message],.chat-user';" +
+                "const count=[...document.querySelectorAll(userSel)].filter(visible).length;" +
+                "return 'FILLED:'+count;})()";
+            web.evaluateJavascript(script, value -> {
+                if (active != job || !busy) return;
+                String result = parseString(value);
+                if (result.contains("NO_COMPOSER")) {
+                    holdForRetry(job, "Couldn't identify " + provider + "'s prompt box.");
+                } else {
+                    userMessagesBeforeSend = parseUserCount(result);
+                    waitForSendButton(job, System.currentTimeMillis() + SEND_BUTTON_TIMEOUT_MS);
+                }
+            });
+        }
+
+        void waitForSendButton(WatchService.Job job, long deadline) {
+            if (active != job || !busy) return;
+            String script = "(() => {" +
+                "const visible=e=>!!(e&&e.getClientRects().length);" +
+                "const els=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(visible);" +
+                "const e=els[els.length-1]; if(!e) return 'NO_COMPOSER';" +
+                "const composer=e.getBoundingClientRect();" +
+                "const skip=x=>{const t=((x.getAttribute('aria-label')||'')+' '+(x.title||'')+' '+(x.innerText||'')+' '+(x.getAttribute('data-testid')||'')).toLowerCase();return /attach|upload|file|paperclip|mic|voice|audio|record|deepthink|deep think|search|think|plus/.test(t)||!!x.querySelector('input[type=file]');};" +
+                "const all=[...document.querySelectorAll('button,[role=button],[tabindex=\"0\"]')].filter(x=>visible(x)&&!skip(x));" +
+                "const pool=all.filter(x=>x.getBoundingClientRect().top>=composer.top-4); if(!pool.length) return 'NO_SEND_BUTTON';" +
+                "pool.sort((a,b)=>{const ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();return (rb.right-ra.right)||(rb.bottom-ra.bottom);});" +
+                "const send=pool[0];" +
+                "if(send.disabled||send.getAttribute('aria-disabled')==='true') return 'SEND_DISABLED';" +
+                "const desc=(send.getAttribute('aria-label')||send.title||send.innerText||send.getAttribute('data-testid')||'button').replace(/\\s+/g,' ').trim().slice(0,40);" +
+                "send.focus();send.click();return 'CLICKED_SEND:'+desc;})()";
+            web.evaluateJavascript(script, value -> {
+                if (active != job || !busy) return;
+                String result = parseString(value);
+                if (result.contains("NO_COMPOSER")) {
+                    holdForRetry(job, "Couldn't identify " + provider + "'s prompt box.");
+                } else if (result.contains("CLICKED_SEND")) {
+                    String desc = result.contains(":") ? result.substring(result.indexOf(':') + 1) : "send control";
+                    status("Clicked " + desc + "; checking that " + provider + " accepted it…");
+                    verifySubmission(job, System.currentTimeMillis() + SUBMIT_VERIFY_TIMEOUT_MS);
+                } else if (System.currentTimeMillis() >= deadline) {
+                    holdForRetry(job, "Prompt filled, but " + provider + "'s send button never became enabled; not sent.");
+                } else {
+                    handler.postDelayed(() -> waitForSendButton(job, deadline), SEND_BUTTON_POLL_MS);
+                }
+            });
+        }
+
+        void verifySubmission(WatchService.Job job, long deadline) {
+            if (active != job || !busy) return;
+            String script = "(() => {const v=e=>!!(e&&e.getClientRects().length);" +
+                "const e=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(v).slice(-1)[0];" +
+                "const t=e?(e.isContentEditable?(e.innerText||e.textContent||''):(e.value||'')):'';" +
+                "const userSel='[data-message-role=user],[data-message-author-role=user],[data-role=user],[data-testid=user-message],[class*=user-message],.chat-user';" +
+                "const count=[...document.querySelectorAll(userSel)].filter(v).length;" +
+                "return JSON.stringify({cleared:!t.trim(),count});})()";
+            web.evaluateJavascript(script, value -> {
+                if (active != job || !busy) return;
+                boolean cleared = false;
+                int count = userMessagesBeforeSend;
+                try {
+                    JSONObject state = new JSONObject(parseString(value));
+                    cleared = state.optBoolean("cleared", false);
+                    count = state.optInt("count", userMessagesBeforeSend);
+                } catch (Exception ignored) {}
+                if (cleared || count > userMessagesBeforeSend) {
+                    try {
+                        String base = job.name.replaceFirst("(?i)\\.txt$", "");
+                        writeAtomically(outputTree, base + "_" + job.hash.substring(0, 8) + ".sent", "sent\n");
+                    } catch (Exception ignored) {
+                        // The poller can also confirm submission when it receives a reply.
+                    }
+                    status("Request submitted. Waiting for " + provider + " to finish…");
+                } else if (System.currentTimeMillis() >= deadline) {
+                    if (sendStrategy < 2) {
+                        sendStrategy++;
+                        trySubmitFallback(job);
+                    } else {
+                        holdForRetry(job, provider + " still has the prompt in its box and no new user message appeared; it was not sent.");
+                    }
+                } else {
+                    handler.postDelayed(() -> verifySubmission(job, deadline), SUBMIT_VERIFY_POLL_MS);
+                }
+            });
+        }
+
+        void checkReply() {
+            responseTicks++;
+            WatchService.Job job = active;
+            if (job == null || web == null) return;
+            boolean code = isCodeJob(job);
+            if (responseTicks > 600) {
+                // Every request runs in its own new chat, so sending it again is safe: retry by itself.
+                holdForRetry(job, code ? "Incomplete reply: timed out waiting for a complete diff."
+                                       : "Timed out waiting for a finished reply.");
+                return;
+            }
+            web.evaluateJavascript(readStateScript(code), value -> {
+                if (active != job || !busy) return;
+                try {
+                    String json = parseString(value);
+                    JSONObject state = new JSONObject(json);
+                    String answer = state.optString("answer", "").trim();
+                    boolean generating = state.optBoolean("generating", true);
+                    boolean fresh = answer.length() > 0 && !state.optString("rendered", "").trim().equals(baseline.trim());
+                    if (fresh) {
+                        if (answer.equals(lastCandidate)) stableTicks++; else { lastCandidate = answer; stableTicks = 0; }
+                        boolean settled = !generating && stableTicks >= 5;
+                        boolean steady = stableTicks >= STEADY_ANSWER_TICKS;
+                        if ((settled || steady) && (!code || state.optBoolean("completePatch", false))) {
+                            finishJob(answer);
+                            return;
+                        }
+                    }
+                    if (responseTicks % 25 == 0) {
+                        status("Waiting for " + provider + "'s reply: "
+                                + (fresh ? answer.length() + " characters, unchanged for " + stableTicks + " checks" : "no new answer on the page yet")
+                                + (generating ? ", a stop control is showing." : "."));
+                    }
+                } catch (Exception ignored) {}
+            });
+        }
+
+        void finishJob(String answer) {
+            WatchService.Job done = active;
+            if (done == null) return;
+            try {
+                String base = done.name.replaceFirst("(?i)\\.txt$", "");
+                String outputName = base + "_" + done.hash.substring(0, 8) + ".response.txt";
+                writeAtomically(outputTree, outputName, answer);
+                completed.add(done.hash);
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putStringSet("completed", new HashSet<>(completed)).putString("state_" + done.hash, "done").apply();
+                busy = false; active = null; baseline = "";
+                handler.removeCallbacks(replyTick);
+                status("Saved reply for " + done.name + " as " + outputName);
+            } catch (Exception e) { holdUncertain("Reply was read, but output write failed: " + e.getMessage()); }
+        }
+
+        /**
+         * The click did not submit. Try the Enter key, then a real tap at the send button's centre,
+         * checking after each one. Only after both fail is the request held for an automatic retry.
+         */
+        void trySubmitFallback(WatchService.Job job) {
+            if (active != job || !busy) return;
+            String script = "(() => {" +
+                "const visible=e=>!!(e&&e.getClientRects().length);" +
+                "const els=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(visible);" +
+                "const e=els[els.length-1]; if(!e) return 'NO_COMPOSER';" +
+                "if(" + sendStrategy + "===1){e.focus();" +
+                "for(const t of ['keydown','keypress','keyup'])e.dispatchEvent(new KeyboardEvent(t,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));" +
+                "return 'ENTER';}" +
+                "const composer=e.getBoundingClientRect();" +
+                "const skip=x=>{const t=((x.getAttribute('aria-label')||'')+' '+(x.title||'')+' '+(x.innerText||'')+' '+(x.getAttribute('data-testid')||'')).toLowerCase();return /attach|upload|file|paperclip|mic|voice|audio|record|deepthink|deep think|search|think|plus/.test(t)||!!x.querySelector('input[type=file]');};" +
+                "const pool=[...document.querySelectorAll('button,[role=button],[tabindex=\"0\"]')].filter(x=>visible(x)&&!skip(x)&&x.getBoundingClientRect().top>=composer.top-4);" +
+                "if(!pool.length) return 'NO_SEND_BUTTON';" +
+                "pool.sort((a,b)=>{const ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();return (rb.right-ra.right)||(rb.bottom-ra.bottom);});" +
+                "const r=pool[0].getBoundingClientRect();const x=r.left+r.width/2,y=r.top+r.height/2;" +
+                "const t=document.elementFromPoint(x,y)||pool[0];" +
+                "const o={bubbles:true,cancelable:true,clientX:x,clientY:y,view:window};" +
+                "t.dispatchEvent(new PointerEvent('pointerdown',o));t.dispatchEvent(new MouseEvent('mousedown',o));" +
+                "t.dispatchEvent(new PointerEvent('pointerup',o));t.dispatchEvent(new MouseEvent('mouseup',o));" +
+                "t.dispatchEvent(new MouseEvent('click',o));return 'POINT_CLICK';})()";
+            web.evaluateJavascript(script, value -> {
+                if (active != job || !busy) return;
+                String result = parseString(value);
+                if (result.contains("NO_COMPOSER")) {
+                    holdForRetry(job, "Couldn't identify " + provider + "'s prompt box.");
+                    return;
+                }
+                status("Send not accepted yet; trying " + (sendStrategy == 1 ? "the Enter key" : "a direct tap") + "…");
+                verifySubmission(job, System.currentTimeMillis() + FALLBACK_VERIFY_TIMEOUT_MS);
+            });
+        }
+
+        /** Hold a request that was not sent, and schedule its next automatic attempt. */
+        void holdForRetry(WatchService.Job job, String reason) {
+            SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+            int tries = prefs.getInt("retries_" + job.hash, 0);
+            busy = false; active = null;
+            handler.removeCallbacks(replyTick);
+            if (tries < AUTO_RETRY_DELAYS_MS.length) {
+                long delay = AUTO_RETRY_DELAYS_MS[tries];
+                prefs.edit().putInt("retries_" + job.hash, tries + 1)
+                        .putLong("retry_at_" + job.hash, System.currentTimeMillis() + delay)
+                        .putString("state_" + job.hash, "retry_wait").apply();
+                status(reason + " Trying again by itself in " + (delay / 60000) + " min (attempt "
+                        + (tries + 2) + " of " + (AUTO_RETRY_DELAYS_MS.length + 1) + ").");
+            } else if (tries < AUTO_RETRY_DELAYS_MS.length + SLOW_RETRY_LIMIT) {
+                if (tries == AUTO_RETRY_DELAYS_MS.length) {
+                    String base = job.name.replaceFirst("(?i)\\.txt$", "");
+                    try {
+                        writeAtomically(outputTree, base + "_" + job.hash.substring(0, 8) + ".failed",
+                                "failed after " + (tries + 1) + " attempts on " + provider + ": " + reason + "\n");
+                    } catch (Exception ignored) {
+                        // The health bar and status line still show the problem on the phone.
+                    }
+                }
+                prefs.edit().putInt("retries_" + job.hash, tries + 1)
+                        .putLong("retry_at_" + job.hash, System.currentTimeMillis() + SLOW_RETRY_MS)
+                        .putString("state_" + job.hash, "retry_wait").apply();
+                status(reason + " Reported to GitHub; still trying by itself every 30 min.");
+            } else {
+                mark(job.hash, "uncertain");
+                status(reason + " Gave up after about a day of automatic retries.");
+            }
+        }
+
+        void holdUncertain(String message) {
+            if (active != null) { holdForRetry(active, message); return; }
+            busy = false; status(message);
+        }
+
+        /** Each request runs in its own new chat, so an interrupted one is safe to send again. */
+        void holdActive() {
+            if (active != null && busy) requeueNow(active.hash);
+            busy = false;
+            active = null;
+            pendingFresh = null;
+            handler.removeCallbacks(replyTick);
+        }
+
+        /**
+         * Page watchdog, run with each health refresh: if the chatbot page is not ready while no request is
+         * running, reload it with growing gaps (15 s, 30 s, 60 s, then every 2 min). Returns a line for the
+         * health bar once the page has been missing for a minute, else null.
+         */
+        String checkPage(long now) {
+            if (busy || pendingFresh != null || (web != null && pageReady)) {
+                pageNotReadySince = 0;
+                return null;
+            }
+            if (pageNotReadySince == 0) pageNotReadySince = now;
+            long wait = Math.min(PAGE_RETRY_MAX_MS, PAGE_RETRY_BASE_MS << Math.min(pageRetries, 4));
+            if (web != null && now - lastPageLoadAt >= wait) {
+                pageRetries++;
+                lastPageLoadAt = now;
+                WatchService.recordStop(MainActivity.this, provider + " page not ready; reload " + pageRetries
+                        + (lastPageError.isEmpty() ? "" : " after: " + lastPageError));
+                web.loadUrl(providerUrl());
+            }
+            if (now - pageNotReadySince < 60_000L) return null;
+            return provider + " page not loaded for " + BridgeHealth.ago(now - pageNotReadySince)
+                    + "; reloading by itself (try " + pageRetries + ")"
+                    + (lastPageError.isEmpty() ? "" : ". Last error: " + lastPageError) + ".";
+        }
     }
 
     private static final String PATCH_COMPLETENESS_SCRIPT =
@@ -569,43 +918,6 @@ public class MainActivity extends Activity {
         return job.prompt.endsWith("Do not include prose, shell commands, or anything outside the diff block.");
     }
 
-    private void checkReply() {
-        responseTicks++;
-        WatchService.Job job = active;
-        if (job == null) return;
-        boolean code = isCodeJob(job);
-        if (responseTicks > 600) {
-            // Every request runs in its own new chat, so sending it again is safe: retry by itself.
-            holdForRetry(job, code ? "Incomplete reply: timed out waiting for a complete diff."
-                                   : "Timed out waiting for a finished reply.");
-            return;
-        }
-        web.evaluateJavascript(readStateScript(code), value -> {
-            if (active != job || !busy) return;
-            try {
-                String json = parseString(value);
-                JSONObject state = new JSONObject(json);
-                String answer = state.optString("answer", "").trim();
-                boolean generating = state.optBoolean("generating", true);
-                boolean fresh = answer.length() > 0 && !state.optString("rendered", "").trim().equals(baseline.trim());
-                if (fresh) {
-                    if (answer.equals(lastCandidate)) stableTicks++; else { lastCandidate = answer; stableTicks = 0; }
-                    boolean settled = !generating && stableTicks >= 5;
-                    boolean steady = stableTicks >= STEADY_ANSWER_TICKS;
-                    if ((settled || steady) && (!code || state.optBoolean("completePatch", false))) {
-                        finishJob(answer);
-                        return;
-                    }
-                }
-                if (responseTicks % 25 == 0) {
-                    showStatus("Waiting for " + selectedProvider + "'s reply: "
-                            + (fresh ? answer.length() + " characters, unchanged for " + stableTicks + " checks" : "no new answer on the page yet")
-                            + (generating ? ", a stop control is showing." : "."));
-                }
-            } catch (Exception ignored) {}
-        });
-    }
-
     private String readAssistantScript() {
         return "(() => {const ss=['[data-message-role=assistant]','[data-message-author-role=assistant]','[data-role=assistant]','[data-testid=chat-message]','.font-claude-response','.ds-markdown','.chat-assistant #response-content-container','.chat-assistant','[class*=markdown]'];" +
             "let a=[];for(const s of ss){a=[...document.querySelectorAll(s)].filter(e=>e.getClientRects().length).map(e=>e.innerText||'').filter(t=>t.trim());if(a.length)break;}" +
@@ -626,88 +938,6 @@ public class MainActivity extends Activity {
             "return JSON.stringify({answer,rendered,completePatch:complete,generating:stop});})()";
     }
 
-    private void finishJob(String answer) {
-        WatchService.Job done = active;
-        if (done == null) return;
-        try {
-            String base = done.name.replaceFirst("(?i)\\.txt$", "");
-            String outputName = base + "_" + done.hash.substring(0, 8) + ".response.txt";
-            writeAtomically(outputTree, outputName, answer);
-            completed.add(done.hash);
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putStringSet("completed", new HashSet<>(completed)).putString("state_" + done.hash, "done").apply();
-            busy = false; active = null; baseline = "";
-            showStatus("Saved reply for " + done.name + " as " + outputName);
-        } catch (Exception e) { holdUncertain("Reply was read, but output write failed: " + e.getMessage()); }
-    }
-
-    /**
-     * The click did not submit. Try the Enter key, then a real tap at the send button's centre,
-     * checking after each one. Only after both fail is the request held for an automatic retry.
-     */
-    private void trySubmitFallback(WatchService.Job job) {
-        if (active != job || !busy) return;
-        String script = "(() => {" +
-            "const visible=e=>!!(e&&e.getClientRects().length);" +
-            "const els=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(visible);" +
-            "const e=els[els.length-1]; if(!e) return 'NO_COMPOSER';" +
-            "if(" + sendStrategy + "===1){e.focus();" +
-            "for(const t of ['keydown','keypress','keyup'])e.dispatchEvent(new KeyboardEvent(t,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));" +
-            "return 'ENTER';}" +
-            "const composer=e.getBoundingClientRect();" +
-            "const skip=x=>{const t=((x.getAttribute('aria-label')||'')+' '+(x.title||'')+' '+(x.innerText||'')+' '+(x.getAttribute('data-testid')||'')).toLowerCase();return /attach|upload|file|paperclip|mic|voice|audio|record|deepthink|deep think|search|think|plus/.test(t)||!!x.querySelector('input[type=file]');};" +
-            "const pool=[...document.querySelectorAll('button,[role=button],[tabindex=\"0\"]')].filter(x=>visible(x)&&!skip(x)&&x.getBoundingClientRect().top>=composer.top-4);" +
-            "if(!pool.length) return 'NO_SEND_BUTTON';" +
-            "pool.sort((a,b)=>{const ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();return (rb.right-ra.right)||(rb.bottom-ra.bottom);});" +
-            "const r=pool[0].getBoundingClientRect();const x=r.left+r.width/2,y=r.top+r.height/2;" +
-            "const t=document.elementFromPoint(x,y)||pool[0];" +
-            "const o={bubbles:true,cancelable:true,clientX:x,clientY:y,view:window};" +
-            "t.dispatchEvent(new PointerEvent('pointerdown',o));t.dispatchEvent(new MouseEvent('mousedown',o));" +
-            "t.dispatchEvent(new PointerEvent('pointerup',o));t.dispatchEvent(new MouseEvent('mouseup',o));" +
-            "t.dispatchEvent(new MouseEvent('click',o));return 'POINT_CLICK';})()";
-        web.evaluateJavascript(script, value -> {
-            if (active != job || !busy) return;
-            String result = parseString(value);
-            if (result.contains("NO_COMPOSER")) {
-                holdForRetry(job, "Couldn't identify " + selectedProvider + "'s prompt box.");
-                return;
-            }
-            showStatus("Send not accepted yet; trying " + (sendStrategy == 1 ? "the Enter key" : "a direct tap") + "…");
-            verifySubmission(job, System.currentTimeMillis() + FALLBACK_VERIFY_TIMEOUT_MS);
-        });
-    }
-
-    /** Hold a request that was not sent, and schedule its next automatic attempt. */
-    private void holdForRetry(WatchService.Job job, String reason) {
-        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        int tries = prefs.getInt("retries_" + job.hash, 0);
-        busy = false; active = null;
-        if (tries < AUTO_RETRY_DELAYS_MS.length) {
-            long delay = AUTO_RETRY_DELAYS_MS[tries];
-            prefs.edit().putInt("retries_" + job.hash, tries + 1)
-                    .putLong("retry_at_" + job.hash, System.currentTimeMillis() + delay)
-                    .putString("state_" + job.hash, "retry_wait").apply();
-            showStatus(reason + " Trying again by itself in " + (delay / 60000) + " min (attempt "
-                    + (tries + 2) + " of " + (AUTO_RETRY_DELAYS_MS.length + 1) + ").");
-        } else if (tries < AUTO_RETRY_DELAYS_MS.length + SLOW_RETRY_LIMIT) {
-            if (tries == AUTO_RETRY_DELAYS_MS.length) {
-                String base = job.name.replaceFirst("(?i)\\.txt$", "");
-                try {
-                    writeAtomically(outputTree, base + "_" + job.hash.substring(0, 8) + ".failed",
-                            "failed after " + (tries + 1) + " attempts: " + reason + "\n");
-                } catch (Exception ignored) {
-                    // The health bar and status line still show the problem on the phone.
-                }
-            }
-            prefs.edit().putInt("retries_" + job.hash, tries + 1)
-                    .putLong("retry_at_" + job.hash, System.currentTimeMillis() + SLOW_RETRY_MS)
-                    .putString("state_" + job.hash, "retry_wait").apply();
-            showStatus(reason + " Reported to GitHub; still trying by itself every 30 min.");
-        } else {
-            mark(job.hash, "uncertain");
-            showStatus(reason + " Gave up after about a day of automatic retries.");
-        }
-    }
-
     /**
      * A request left "processing" was cut off (the app was closed, updated or killed mid-request;
      * bridge #52, 4 Dec). Each request now runs in its own new chat, so sending it again is safe:
@@ -724,7 +954,7 @@ public class MainActivity extends Activity {
             Object value = entry.getValue();
             if (!key.startsWith("state_") || !("processing".equals(value) || "uncertain".equals(value))) continue;
             String hash = key.substring("state_".length());
-            if (busy && active != null && hash.equals(active.hash)) continue;
+            if (isRunningNow(hash)) continue;
             edit.putString(key, "retry_wait").putLong("retry_at_" + hash, now);
             count++;
         }
@@ -732,9 +962,11 @@ public class MainActivity extends Activity {
         return count;
     }
 
-    private void holdUncertain(String message) {
-        if (active != null) { holdForRetry(active, message); return; }
-        busy = false; showStatus(message);
+    private boolean isRunningNow(String hash) {
+        for (ChatSlot slot : slots) {
+            if (slot.busy && slot.active != null && hash.equals(slot.active.hash)) return true;
+        }
+        return false;
     }
 
     private void mark(String hash, String state) {
@@ -754,7 +986,7 @@ public class MainActivity extends Activity {
                 if (prompt.trim().isEmpty()) continue;
                 String hash = sha256(d.name + "\n" + prompt);
                 String state = getSharedPreferences(PREFS, MODE_PRIVATE).getString("state_" + hash, "");
-                if (busy && active != null && hash.equals(active.hash)) continue;
+                if (isRunningNow(hash)) continue;
                 if ("uncertain".equals(state) || "processing".equals(state) || "retry_wait".equals(state)) {
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove("state_" + hash)
                             .remove("retries_" + hash).remove("retry_at_" + hash).apply();
@@ -863,7 +1095,22 @@ public class MainActivity extends Activity {
         catch (Exception e) { return value == null ? "" : value; }
     }
 
-    private void showStatus(String text) { if (status != null) status.setText(text); }
+    private void showStatus(String text) {
+        generalStatus = text == null ? "" : text;
+        refreshStatus();
+    }
+
+    /** The status line shows the latest app message and, with two chatbots, one line for each. */
+    private void refreshStatus() {
+        if (status == null) return;
+        StringBuilder text = new StringBuilder(generalStatus);
+        for (ChatSlot slot : slots) {
+            if (slot.lastStatus.isEmpty()) continue;
+            if (text.length() > 0) text.append('\n');
+            text.append(slots.size() > 1 ? slot.provider + ": " + slot.lastStatus : slot.lastStatus);
+        }
+        status.setText(text.toString());
+    }
 
     private final Runnable healthTick = new Runnable() {
         @Override public void run() {
@@ -886,50 +1133,34 @@ public class MainActivity extends Activity {
         }
     };
 
+    /** The top bar: bridge health, any chatbot page that won't load, and what each chatbot is doing. */
     private void showHealth(BridgeHealth.Result result) {
         if (health == null || destroyed) return;
         long now = System.currentTimeMillis();
-        String pageLine = checkPage(now);
         int level = result.level;
-        String text = result.text();
-        if (pageLine != null) {
-            int pageLevel = now - pageNotReadySince > 5 * 60_000L ? BridgeHealth.RED : BridgeHealth.AMBER;
-            if (pageLevel > level) {
-                level = pageLevel;
-                text = (pageLevel == BridgeHealth.RED ? "🔴 Bridge problem: " : "🟠 Bridge: ") + pageLine
-                        + "\n" + String.join("\n", result.lines);
-            } else {
-                text = text + "\n" + pageLine;
-            }
+        List<String> pageLines = new ArrayList<>();
+        int pageLevel = BridgeHealth.GREEN;
+        for (ChatSlot slot : slots) {
+            String line = slot.checkPage(now);
+            if (line == null) continue;
+            pageLines.add(line);
+            int lineLevel = now - slot.pageNotReadySince > 5 * 60_000L ? BridgeHealth.RED : BridgeHealth.AMBER;
+            pageLevel = Math.max(pageLevel, lineLevel);
         }
+        String text;
+        if (!pageLines.isEmpty() && pageLevel > level) {
+            level = pageLevel;
+            text = (pageLevel == BridgeHealth.RED ? "🔴 Bridge problem: " : "🟠 Bridge: ") + pageLines.get(0)
+                    + "\n" + String.join("\n", result.lines);
+            for (int i = 1; i < pageLines.size(); i++) text = text + "\n" + pageLines.get(i);
+        } else {
+            text = result.text();
+            for (String line : pageLines) text = text + "\n" + line;
+        }
+        for (ChatSlot slot : slots) text = text + "\n💬 " + slot.provider + ": " + slot.summary();
         health.setText(text);
         health.setBackgroundColor(level == BridgeHealth.RED ? 0xFFB71C1C
                 : level == BridgeHealth.AMBER ? 0xFFE65100 : 0xFF1B5E20);
-    }
-
-    /**
-     * Page watchdog, run with each health refresh: if the chatbot page is not ready while no request is
-     * running, reload it with growing gaps (15 s, 30 s, 60 s, then every 2 min). Returns a line for the
-     * health bar once the page has been missing for a minute, else null.
-     */
-    private String checkPage(long now) {
-        if (busy || pendingFresh != null || (web != null && pageReady)) {
-            pageNotReadySince = 0;
-            return null;
-        }
-        if (pageNotReadySince == 0) pageNotReadySince = now;
-        long wait = Math.min(PAGE_RETRY_MAX_MS, PAGE_RETRY_BASE_MS << Math.min(pageRetries, 4));
-        if (web != null && now - lastPageLoadAt >= wait) {
-            pageRetries++;
-            lastPageLoadAt = now;
-            WatchService.recordStop(this, "Chatbot page not ready; reload " + pageRetries
-                    + (lastPageError.isEmpty() ? "" : " after: " + lastPageError));
-            web.loadUrl(providerUrl());
-        }
-        if (now - pageNotReadySince < 60_000L) return null;
-        return selectedProvider + " page not loaded for " + BridgeHealth.ago(now - pageNotReadySince)
-                + "; reloading by itself (try " + pageRetries + ")"
-                + (lastPageError.isEmpty() ? "" : ". Last error: " + lastPageError) + ".";
     }
 
     /** Show the switch, the allowed accounts and the newest access events (runner log + changes made here). */
@@ -1099,24 +1330,18 @@ public class MainActivity extends Activity {
     }
 
     private void holdActive() {
-        // Each request runs in its own new chat, so an interrupted one is safe to send again.
-        if (active != null && busy) requeueNow(active.hash);
-        busy = false;
-        active = null;
-        handler.removeCallbacks(replyTick);
+        for (ChatSlot slot : slots) slot.holdActive();
     }
 
     @Override protected void onDestroy() {
         if (running || resumeAfterPageLoad) WatchService.recordStop(this, "Activity destroyed; folder service remains independent");
         destroyed = true;
         WatchService.detach(this);
-        holdActive();
-        handler.removeCallbacksAndMessages(null);
         healthHandler.removeCallbacksAndMessages(null);
         healthExecutor.shutdownNow();
         running = false;
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        if (web != null) { web.stopLoading(); web.destroy(); }
+        for (ChatSlot slot : slots) slot.destroy();
         super.onDestroy();
     }
 }

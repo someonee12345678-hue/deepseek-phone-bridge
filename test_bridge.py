@@ -80,6 +80,12 @@ class RoutingTests(unittest.TestCase):
             self.assertIn("Answer using synthetic data.", saved)
             self.assertEqual(state["jobs"]["901"]["status"], "waiting_for_phone_reply")
 
+    def test_opencode_repo_is_an_allowed_code_target(self):
+        target, files, _ = bridge.code_headers(
+            "TARGET: someonee12345678-hue/Opencode-\nFILES: research/a.py\nPROMPT:\nchange")
+        self.assertEqual(target, "someonee12345678-hue/Opencode-")
+        self.assertEqual(files, ["research/a.py"])
+
     def test_universal_job_accepts_qwen_as_provider(self):
         job = job_protocol.parse_generic_job(
             "[Builder-Code] Add a synthetic example",

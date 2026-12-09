@@ -56,11 +56,12 @@ public final class WatchService extends Service {
     private boolean scanScheduled;
 
     static final class Job {
-        final String name, hash, prompt;
-        Job(String name, String hash, String prompt) {
+        final String name, hash, prompt, provider;
+        Job(String name, String hash, String prompt, String provider) {
             this.name = name;
             this.hash = hash;
             this.prompt = prompt;
+            this.provider = provider;
         }
     }
 
@@ -126,16 +127,28 @@ public final class WatchService extends Service {
                 return;
             }
             MainActivity current = activity.get();
-            if (current != null && !current.canAcceptJob()) {
+            if (current != null && !current.canAcceptAnyJob()) {
                 handler.postDelayed(this, 4000);
                 return;
             }
             String folder = state().getString("shared_tree", null);
-            String provider = state().getString("chatbot_provider", "DeepSeek");
+            // Two chatbots can run at once (9 Dec 2026): look for a prompt for each free one, first
+            // chatbot first. Prompts with no PHONE-CHAT-PROVIDER line go to the first chatbot only.
+            String providers = MainActivity.activeProviders(state());
+            String first = providers.split(",")[0];
+            List<String> free = new ArrayList<>();
+            for (String name : providers.split(",")) {
+                if (current == null || current.canAcceptJob(name)) free.add(name);
+            }
             scanner.execute(() -> {
                 Job candidate = null;
                 String failure = null;
-                try { candidate = findNextJob(folder, provider); }
+                try {
+                    for (String name : free) {
+                        candidate = findNextJob(folder, name, name.equals(first));
+                        if (candidate != null) break;
+                    }
+                }
                 catch (Exception e) { failure = "Folder scan interrupted: " + e.getClass().getSimpleName(); }
                 Job job = candidate;
                 String reason = failure;
@@ -144,7 +157,7 @@ public final class WatchService extends Service {
                     if (reason != null && !reason.equals(lastScanError)) recordStop(WatchService.this, reason);
                     lastScanError = reason;
                     if (reason == null && java.util.Objects.equals(folder, state().getString("shared_tree", null))
-                            && provider.equals(state().getString("chatbot_provider", "DeepSeek"))) dispatch(job);
+                            && providers.equals(MainActivity.activeProviders(state()))) dispatch(job);
                     handler.removeCallbacks(scan);
                     handler.postDelayed(scan, 4000);
                 });
@@ -228,7 +241,7 @@ public final class WatchService extends Service {
 
     private void dispatch(Job job) {
         MainActivity current = activity.get();
-        if (current != null && !current.canAcceptJob()) return;
+        if (current != null && job != null && !current.canAcceptJob(job.provider)) return;
         if (job != null && !isEligible(state(), job.hash)) return;
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (job == null || current != null) {
@@ -286,7 +299,7 @@ public final class WatchService extends Service {
                 && prefs.getLong("retry_at_" + hash, Long.MAX_VALUE) <= System.currentTimeMillis();
     }
 
-    private Job findNextJob(String folder, String provider) throws Exception {
+    private Job findNextJob(String folder, String provider, boolean takesUnmarked) throws Exception {
         SharedPreferences prefs = state();
         if (folder == null) throw new IOException("Folder not selected");
         List<Document> documents = listDocuments(Uri.parse(folder));
@@ -308,8 +321,10 @@ public final class WatchService extends Service {
                 int end = prompt.indexOf('\n');
                 if (end < 0 || !provider.equals(prompt.substring(header.length(), end).trim())) continue;
                 prompt = prompt.substring(end + 1).replaceFirst("\\A\\s*\\n", "");
+            } else if (!takesUnmarked) {
+                continue;
             }
-            if (!prompt.trim().isEmpty()) return new Job(document.name, hash, prompt);
+            if (!prompt.trim().isEmpty()) return new Job(document.name, hash, prompt, provider);
         }
         return null;
     }
