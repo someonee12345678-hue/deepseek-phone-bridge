@@ -8,6 +8,7 @@ branch and apply the patch for human review.
 from __future__ import annotations
 
 import argparse
+import difflib
 import re
 import subprocess
 import sys
@@ -110,12 +111,144 @@ def validate_paths(patch: str) -> int:
     return len(headers)
 
 
-def load_patch(response_path: Path) -> tuple[str, int]:
+# Edit blocks (9 Dec 2026). DeepSeek's first real job (bridge #73) came back as a diff that
+# git rejected ("No valid patches in input"). Chat models copy exact text far more reliably than
+# they write unified diffs, so code jobs now ask for find-and-replace blocks:
+#   FILE: path/in/FILES
+#   <<<<<<< SEARCH
+#   exact lines from the file
+#   =======
+#   replacement lines
+#   >>>>>>> REPLACE
+# This tool turns them into a normal Git diff against the pinned base, so every later
+# check (git apply --check, recovery proof, allowed paths) stays the same.
+SEARCH_MARK = "<<<<<<< SEARCH"
+DIVIDER_MARK = "======="
+REPLACE_MARK = ">>>>>>> REPLACE"
+FILE_LINE_RE = re.compile(r"^\s*FILE:\s*`?([^`\s]+)`?\s*$")
+
+
+def has_edit_blocks(response: str) -> bool:
+    return any(line.strip() == SEARCH_MARK for line in response.splitlines())
+
+
+def parse_edit_blocks(response: str) -> list[tuple[str, str, str]]:
+    """Return (path, search, replace) triples, in order. Text outside blocks is ignored."""
+    edits: list[tuple[str, str, str]] = []
+    current_file = None
+    mode = None
+    search: list[str] = []
+    replace: list[str] = []
+    for line in response.replace("\r\n", "\n").split("\n"):
+        stripped = line.strip()
+        if mode is None:
+            match = FILE_LINE_RE.match(line)
+            if match:
+                current_file = match.group(1)
+            elif stripped == SEARCH_MARK:
+                if not current_file:
+                    raise PatchError("An edit block has no FILE line before it.")
+                mode, search, replace = "search", [], []
+        elif mode == "search":
+            if stripped == DIVIDER_MARK:
+                mode = "replace"
+            else:
+                search.append(line)
+        else:
+            if stripped == REPLACE_MARK:
+                edits.append((current_file, "\n".join(search), "\n".join(replace)))
+                mode = None
+            else:
+                replace.append(line)
+    if mode is not None:
+        raise PatchError("The last edit block is not closed with >>>>>>> REPLACE.")
+    if not edits:
+        raise PatchError("No complete edit blocks were found.")
+    return edits
+
+
+def _replace_once(text: str, search: str, replace: str) -> str | None:
+    """Exact match first, then a match that ignores trailing spaces on each line."""
+    if search in text:
+        return text.replace(search, replace, 1)
+    lines = text.split("\n")
+    wanted = [line.rstrip() for line in search.split("\n")]
+    size = len(wanted)
+    for start in range(len(lines) - size + 1):
+        if [line.rstrip() for line in lines[start:start + size]] == wanted:
+            return "\n".join(lines[:start] + replace.split("\n") + lines[start + size:])
+    return None
+
+
+def edits_to_patch(edits: list[tuple[str, str, str]], read_file) -> str:
+    """Apply the edits to the base text of each file and return a Git unified diff."""
+    originals: dict[str, str | None] = {}
+    updated: dict[str, str] = {}
+    for number, (path, search, replace) in enumerate(edits, 1):
+        if path not in originals:
+            originals[path] = read_file(path)
+            updated[path] = originals[path] or ""
+        if not search.strip():
+            if originals[path] is not None or updated[path]:
+                raise PatchError(f"Edit {number} ({path}): SEARCH is empty but the file already exists.")
+            updated[path] = replace if replace.endswith("\n") else replace + "\n"
+            continue
+        result = _replace_once(updated[path], search, replace)
+        if result is None:
+            raise PatchError(f"Edit {number} ({path}): the SEARCH text was not found in the file.")
+        updated[path] = result
+    parts = []
+    for path, before in originals.items():
+        after = updated[path]
+        if before == after:
+            continue
+        old_lines = [] if before is None else before.splitlines(keepends=True)
+        new_lines = after.splitlines(keepends=True)
+        if old_lines and not old_lines[-1].endswith("\n"):
+            old_lines[-1] += "\n"
+        if new_lines and not new_lines[-1].endswith("\n"):
+            new_lines[-1] += "\n"
+        header = f"diff --git a/{path} b/{path}\n"
+        if before is None:
+            header += "new file mode 100644\n"
+        body = "".join(difflib.unified_diff(
+            old_lines, new_lines,
+            fromfile="/dev/null" if before is None else f"a/{path}", tofile=f"b/{path}", n=3))
+        parts.append(header + body)
+    if not parts:
+        raise PatchError("The edit blocks change nothing.")
+    return "".join(parts)
+
+
+def git_file_reader(repo: Path, rev: str):
+    def read(path: str) -> str | None:
+        shown = subprocess.run(
+            ["git", "-C", str(repo), "show", f"{rev}:{path}"],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        )
+        return shown.stdout if shown.returncode == 0 else None
+    return read
+
+
+def load_patch(response_path: Path, repo: Path | None = None, rev: str = "HEAD") -> tuple[str, int]:
     try:
         response = response_path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         raise PatchError(f"Cannot read response file: {exc}") from exc
-    patch = extract_patch(response)
+    if has_edit_blocks(response):
+        if repo is None:
+            raise PatchError("Edit blocks need the repository to read the base files.")
+        edits = parse_edit_blocks(response)
+        for path, _search, _replace in edits:
+            raw = PurePosixPath(path)
+            if raw.is_absolute() or "\\" in path or any(
+                    part in ("", ".", "..", ".git") for part in raw.parts):
+                raise PatchError(f"Unsafe edit path: {path}")
+        patch = edits_to_patch(edits, git_file_reader(repo, rev))
+    else:
+        patch = extract_patch(response)
+    if len(patch.encode("utf-8")) > MAX_PATCH_BYTES:
+        raise PatchError("Patch exceeds the 1 MB safety limit.")
     return patch, validate_paths(patch)
 
 
@@ -147,7 +280,7 @@ def main() -> int:
 
     try:
         root, base = prepare_repo(args.repo)
-        patch, files = load_patch(args.response.expanduser())
+        patch, files = load_patch(args.response.expanduser(), root, base)
         check = subprocess.run(
             ["git", "-C", str(root), "apply", "--check", *APPLY_OPTIONS, "-"],
             input=patch,
@@ -207,6 +340,10 @@ def main() -> int:
         return 0
     except PatchError as exc:
         print(f"Patch stopped safely: {exc}", file=sys.stderr)
+        # The bridge forwards only "Git diagnostic:" lines; edit-block problems are ours, not Git's.
+        if str(exc).startswith(("Edit ", "An edit block", "The last edit block", "No complete edit",
+                                "The edit blocks", "Unsafe edit path", "Expected a unified diff")):
+            print(f"Git diagnostic: {exc}", file=sys.stderr)
         return 2
 
 
