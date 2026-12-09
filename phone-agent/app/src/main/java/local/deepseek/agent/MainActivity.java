@@ -58,6 +58,19 @@ public class MainActivity extends Activity {
         "const pref=[...document.querySelectorAll('textarea.message-input-textarea')].filter(visible);" +
         "const els=pref.length?pref:[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(visible);" +
         "const e=els[els.length-1]; if(!e) return 'NO_COMPOSER';";
+    /** Shared helpers for the model-menu scripts: visible leaf elements by exact text, short labels, clicks. */
+    private static final String MENU_HELPERS_JS =
+        "const vis=e=>!!(e&&e.getClientRects().length);" +
+        "const norm=t=>(t||'').replace(/\\s+/g,' ').trim().toLowerCase();" +
+        "const leaf=w=>[...document.querySelectorAll('button,[role=button],[role=combobox],[role=option],[role=menuitem],[role=menuitemradio],li,span,div,p')]" +
+        ".filter(e=>vis(e)&&e.children.length<=3&&norm(e.innerText)===w);" +
+        "const desc=e=>(e.tagName||'').toLowerCase()+'.'+String(e.getAttribute('class')||'').trim().split(/\\s+/).slice(0,2).join('.')" +
+        "+(e.getAttribute('role')?'[role='+e.getAttribute('role')+']':'');" +
+        "const fire=(t,style)=>{if(style===1){t.click();return;}" +
+        "const r=t.getBoundingClientRect();const kind=style===2?'touch':'mouse';" +
+        "const o={bubbles:true,cancelable:true,composed:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2,view:window,button:0,isPrimary:true,pointerId:1,pointerType:kind};" +
+        "t.dispatchEvent(new PointerEvent('pointerdown',Object.assign({buttons:1},o)));t.dispatchEvent(new MouseEvent('mousedown',Object.assign({buttons:1},o)));" +
+        "t.dispatchEvent(new PointerEvent('pointerup',o));t.dispatchEvent(new MouseEvent('mouseup',o));t.dispatchEvent(new MouseEvent('click',o));};";
     private static final String KNOWN_SEND_SELECTOR = ".message-input-right-button-send,#send-message-button";
     // Before every Qwen job the app checks which model the new chat opened with (Micah, 9 Dec 13:43:
     // "Qwen4 keeps changing to lower model on its own"). It takes the newest text model the account lists
@@ -87,6 +100,7 @@ public class MainActivity extends Activity {
         ".filter(vis).map(e=>(e.innerText||'').replace(/\\s+/g,' ').trim()).filter(Boolean)[0]||'';" +
         "const ok=target?norm(current)===norm(target):shown.some(t=>/^qwen[\\s-]*4/i.test(t));" +
         "return JSON.stringify({wait:false,target:target||'a Qwen4 model',current,ok,checkable:!!(target&&current)," +
+        "targetId:best.length?best[0].id:'',currentId:named?named.id:''," +
         "canPick:!!(target&&current),toast:toast.slice(0,150),listed:list.length});})()";
     private static final String DIAGNOSTIC_SCRIPT = "(() => {" +
         "const vis=e=>!!(e&&e.getClientRects().length);" +
@@ -532,6 +546,9 @@ public class MainActivity extends Activity {
         int userMessagesBeforeSend = 0;
         int sendStrategy = 0;
         boolean refilled = false;
+        int modelTries = 0;
+        boolean modelReloaded = false;
+        final StringBuilder modelReport = new StringBuilder();
         String lastStatus = "";
         final Handler handler = new Handler();
 
@@ -674,6 +691,7 @@ public class MainActivity extends Activity {
                 status("Open " + provider + " and sign in before starting a request."); return;
             }
             busy = true; active = job; stableTicks = 0; responseTicks = 0; lastCandidate = ""; userMessagesBeforeSend = 0; sendStrategy = 0; refilled = false;
+            modelTries = 0; modelReloaded = false; modelReport.setLength(0);
             if (!getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                     .putString("state_" + job.hash, "processing").commit()) {
                 busy = false;
@@ -704,7 +722,7 @@ public class MainActivity extends Activity {
                 if (active != job || !busy) return;
                 baseline = parseString(value);
                 if (PROVIDER_QWEN.equals(provider)) {
-                    ensureQwenModel(job, 0, System.currentTimeMillis() + QWEN_MODEL_LIST_TIMEOUT_MS);
+                    ensureQwenModel(job, System.currentTimeMillis() + QWEN_MODEL_LIST_TIMEOUT_MS);
                 } else {
                     submitJob(job);
                 }
@@ -901,25 +919,29 @@ public class MainActivity extends Activity {
         }
 
         /**
-         * Qwen only: make sure the new chat runs the best Qwen4 model before anything is sent. If it opened
-         * with another model, open Qwen's model menu and pick it (twice at most); if that fails, hold the
-         * job so a weaker model never answers it, and say which model Qwen showed and any notice it gave.
+         * Qwen only: make sure the new chat runs the best model the account lists (Qwen4 when offered)
+         * before anything is sent. 0.5.9 could read the model but its one menu click didn't switch it
+         * (Micah, 9 Dec 14:52: "Qwen is failing to change the model"; the chat showed Qwen3.7-Plus, the
+         * best listed was Qwen3.8-Max). Now: three menu tries with different click styles, then one
+         * reopen with the model preselected (Qwen's saved choice in local storage and ?models=), then
+         * hold. Every try is noted, and the note goes to GitHub with the hold reason.
          */
-        void ensureQwenModel(WatchService.Job job, int attempt, long deadline) {
+        void ensureQwenModel(WatchService.Job job, long deadline) {
             if (active != job || !busy || web == null) return;
             web.evaluateJavascript(QWEN_MODEL_SCRIPT, value -> {
                 if (active != job || !busy || web == null) return;
                 JSONObject state;
                 try { state = new JSONObject(parseString(value)); } catch (Exception e) { state = new JSONObject(); }
                 if (state.optBoolean("wait", false) && System.currentTimeMillis() < deadline) {
-                    handler.postDelayed(() -> ensureQwenModel(job, attempt, deadline), 500);
+                    handler.postDelayed(() -> ensureQwenModel(job, deadline), 500);
                     return;
                 }
                 String target = state.optString("target", "a Qwen4 model");
                 String current = state.optString("current", "");
                 String toast = state.optString("toast", "");
                 if (state.optBoolean("ok", false)) {
-                    status("Qwen model checked: " + target + ". Sending " + job.name + "…");
+                    status("Qwen model checked: " + target + (modelReport.length() > 0 ? " (switched by the app)" : "")
+                            + ". Sending " + job.name + "…");
                     submitJob(job);
                     return;
                 }
@@ -929,36 +951,94 @@ public class MainActivity extends Activity {
                     submitJob(job);
                     return;
                 }
-                if (attempt < 2 && state.optBoolean("canPick", false)) {
-                    status("Qwen opened with " + current + "; switching to " + target + "…");
-                    web.evaluateJavascript(clickTextScript(current, true), opened ->
-                        handler.postDelayed(() -> {
-                            if (active != job || !busy || web == null) return;
-                            web.evaluateJavascript(clickTextScript(target, false), picked ->
-                                handler.postDelayed(() -> ensureQwenModel(job, attempt + 1,
-                                        System.currentTimeMillis() + QWEN_MODEL_LIST_TIMEOUT_MS), 1500));
-                        }, 900));
+                if (modelTries < 3) {
+                    switchModelOnce(job, current, target, modelTries++);
                     return;
                 }
-                String shown = current.isEmpty() ? "no model name we could read" : current;
-                holdForRetry(job, "Qwen shows " + shown + ", not " + target + "; not sent, so a weaker model "
-                        + "never answers." + (toast.isEmpty() ? "" : " Qwen says: " + toast));
+                String targetId = state.optString("targetId", "");
+                if (!modelReloaded && !targetId.isEmpty()) {
+                    modelReloaded = true;
+                    reopenWithModel(job, state.optString("currentId", ""), targetId, target);
+                    return;
+                }
+                holdForRetry(job, "Qwen shows " + current + ", not " + target + "; not sent, so a weaker model "
+                        + "never answers." + (toast.isEmpty() ? "" : " Qwen says: " + toast)
+                        + " Tried: " + modelReport + ".");
             });
         }
 
-        /** A click on the visible element whose whole text is {@code text} (Qwen's model menu). */
-        String clickTextScript(String text, boolean opener) {
-            return "(() => {const vis=e=>!!(e&&e.getClientRects().length);" +
-                "const norm=t=>(t||'').replace(/\\s+/g,' ').trim().toLowerCase();const want=norm(" + JSONObject.quote(text) + ");" +
-                "const hits=[...document.querySelectorAll('button,[role=button],[role=combobox],[role=option],[role=menuitem],li,span,div,p')]" +
-                ".filter(e=>vis(e)&&e.children.length<=3&&norm(e.innerText)===want);if(!hits.length) return 'NOT_FOUND';" +
-                "const h=hits[" + (opener ? "0" : "hits.length-1") + "];" +
-                "const t=h.closest('" + (opener ? "button,[role=button],[role=combobox],[class*=select],[class*=model]"
-                        : "[role=option],[role=menuitem],li,button,[class*=item]") + "')||h;" +
-                "const r=t.getBoundingClientRect();const o={bubbles:true,cancelable:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2,view:window};" +
-                "t.dispatchEvent(new PointerEvent('pointerdown',o));t.dispatchEvent(new MouseEvent('mousedown',o));" +
-                "t.dispatchEvent(new PointerEvent('pointerup',o));t.dispatchEvent(new MouseEvent('mouseup',o));" +
-                "t.dispatchEvent(new MouseEvent('click',o));return 'CLICKED';})()";
+        void noteModel(String note) {
+            if (modelReport.length() > 0) modelReport.append("; ");
+            modelReport.append(note);
+            if (modelReport.length() > 330) modelReport.setLength(330);
+        }
+
+        /** One menu try: open Qwen's model menu with click style {@code style}, see what it shows, pick. */
+        void switchModelOnce(WatchService.Job job, String current, String target, int style) {
+            status("Qwen opened with " + current + "; switching to " + target + " (try " + (style + 1) + " of 3)…");
+            web.evaluateJavascript(menuOpenScript(current, target, style), opened ->
+                handler.postDelayed(() -> {
+                    if (active != job || !busy || web == null) return;
+                    web.evaluateJavascript(menuStateScript(), menu -> {
+                        if (active != job || !busy || web == null) return;
+                        noteModel("try" + (style + 1) + " open " + parseString(opened) + ", menu " + parseString(menu));
+                        web.evaluateJavascript(menuPickScript(target, style), picked -> {
+                            noteModel("pick " + parseString(picked));
+                            handler.postDelayed(() -> ensureQwenModel(job,
+                                    System.currentTimeMillis() + QWEN_MODEL_LIST_TIMEOUT_MS), 1500);
+                        });
+                    });
+                }, 900));
+        }
+
+        /** Last try: rewrite Qwen's saved model choice, reopen with ?models=, and check again. */
+        void reopenWithModel(WatchService.Job job, String currentId, String targetId, String target) {
+            String script = "(() => {const from=" + JSONObject.quote(currentId) + ",to=" + JSONObject.quote(targetId) + ";" +
+                "if(!from) return 'no current id';const changed=[];" +
+                "try{for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);const v=localStorage.getItem(k)||'';" +
+                "if(v.length<2000&&v.includes(from)){localStorage.setItem(k,v.split(from).join(to));changed.push(k);}}}" +
+                "catch(e){return 'storage error';}" +
+                "return changed.length?'rewrote '+changed.join(',').slice(0,80):'no saved choice';})()";
+            web.evaluateJavascript(script, stored -> {
+                if (active != job || !busy || web == null) return;
+                noteModel("storage " + parseString(stored) + ", reopen ?models=" + targetId);
+                status("Reopening Qwen with " + target + " preselected…");
+                pendingFresh = job;
+                pageReady = false;
+                web.loadUrl("https://chat.qwen.ai/?models=" + Uri.encode(targetId));
+                handler.postDelayed(() -> {
+                    if (pendingFresh == job && active == job && busy) {
+                        pendingFresh = null;
+                        holdForRetry(job, "The new " + provider + " chat didn't open.");
+                    }
+                }, FRESH_CHAT_TIMEOUT_MS);
+            });
+        }
+
+        String menuOpenScript(String current, String target, int style) {
+            return "(() => {" + MENU_HELPERS_JS +
+                "if(leaf(norm(" + JSONObject.quote(target) + ")).length) return 'already open';" +
+                "const hits=leaf(norm(" + JSONObject.quote(current) + "));if(!hits.length) return 'selector not found';" +
+                "const h=hits[0];const t=h.closest('button,[role=button],[role=combobox],[aria-haspopup],[class*=select],[class*=model],[class*=dropdown]')||h;" +
+                "fire(t," + style + ");" +
+                (style == 2 ? "if(t.focus)t.focus();t.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',bubbles:true}));" : "") +
+                "return desc(t);})()";
+        }
+
+        String menuStateScript() {
+            return "(() => {" + MENU_HELPERS_JS +
+                "const names=(Array.isArray(window.__pbModels)?window.__pbModels:[]).map(m=>m.name);" +
+                "const seen=names.map(n=>n+' x'+leaf(norm(n)).length).join(', ');" +
+                "const pops=[...document.querySelectorAll('[role=menu],[role=listbox],[role=dialog],[class*=dropdown],[class*=popover],[class*=drawer],[class*=popup]')].filter(vis).length;" +
+                "return seen+', '+pops+' popup(s)';})()";
+        }
+
+        String menuPickScript(String target, int style) {
+            return "(() => {" + MENU_HELPERS_JS +
+                "const hits=leaf(norm(" + JSONObject.quote(target) + "));if(!hits.length) return 'not shown';" +
+                "const h=hits[hits.length-1];" +
+                "const t=h.closest('[role=option],[role=menuitem],[role=menuitemradio],li,button,[class*=item],[class*=option]')||h;" +
+                "fire(t," + style + ");return desc(t);})()";
         }
 
         /** Type the prompt in through the editor, so pages that ignore a set value register it. */
@@ -996,11 +1076,15 @@ public class MainActivity extends Activity {
                 status(reason + " Trying again by itself in " + (delay / 60000) + " min (attempt "
                         + (tries + 2) + " of " + (AUTO_RETRY_DELAYS_MS.length + 1) + ").");
             } else if (tries < AUTO_RETRY_DELAYS_MS.length + SLOW_RETRY_LIMIT) {
-                if (tries == AUTO_RETRY_DELAYS_MS.length) {
+                // First report, or the reason changed since (0.6.0): 0.5.9's new hold reasons never
+                // reached GitHub for #84-#88 because they had passed the first report already.
+                if (tries == AUTO_RETRY_DELAYS_MS.length
+                        || !reason.equals(prefs.getString("failed_reason_" + job.hash, ""))) {
                     String base = job.name.replaceFirst("(?i)\\.txt$", "");
                     try {
                         writeAtomically(outputTree, base + "_" + job.hash.substring(0, 8) + ".failed",
                                 "failed after " + (tries + 1) + " attempts on " + provider + ": " + reason + "\n");
+                        prefs.edit().putString("failed_reason_" + job.hash, reason).apply();
                     } catch (Exception ignored) {
                         // The health bar and status line still show the problem on the phone.
                     }
