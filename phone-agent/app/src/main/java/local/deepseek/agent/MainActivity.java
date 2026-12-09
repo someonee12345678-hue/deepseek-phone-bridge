@@ -273,11 +273,14 @@ public class MainActivity extends Activity {
     }
 
     private void chooseProvider() {
-        if (running || anyBusy()) {
-            showStatus("Pause watching before switching chatbots.");
+        ChatSlot first = slots.get(0);
+        if (first.busy) {
+            // 0.5.6 refused any change while watching, and only said so in the status line (Micah,
+            // 9 Dec 12:27: "I can't select it"). Now only a chatbot in the middle of a request waits.
+            Toast.makeText(this, first.provider + " is working on a request. Change it when its line on top says ready.",
+                    Toast.LENGTH_LONG).show();
             return;
         }
-        ChatSlot first = slots.get(0);
         int selected = 0;
         for (int i = 0; i < PROVIDERS.length; i++) if (PROVIDERS[i].equals(first.provider)) selected = i;
         new AlertDialog.Builder(this)
@@ -303,10 +306,8 @@ public class MainActivity extends Activity {
     }
 
     private void chooseSecond() {
-        if (running || anyBusy()) {
-            showStatus("Pause watching before changing chatbots.");
-            return;
-        }
+        // Adding or removing the second chatbot never disturbs the first one, so it works while
+        // watching (9 Dec 2026). Removing a chatbot mid-request sends that request again later.
         List<String> options = new ArrayList<>();
         options.add("Off");
         for (String provider : PROVIDERS) if (!provider.equals(slots.get(0).provider)) options.add(provider);
