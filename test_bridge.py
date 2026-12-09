@@ -224,8 +224,7 @@ class RoutingTests(unittest.TestCase):
                      "request": "Edit", "checkout": str(checkout.resolve()), "ready": False,
                      "context": "{}"}
             prompt = "Edit\n\nTarget repository: " + TARGET + "\nFILES from the pinned checkout (JSON):\n{}"
-            prompt += "\n\nReturn exactly one fenced diff block marked diff, containing a standard Git unified diff. "
-            prompt += "Do not include prose, shell commands, or anything outside the diff block."
+            prompt += "\n\n" + bridge.EDIT_BLOCK_INSTRUCTIONS
             prompt = "PHONE-CHAT-PROVIDER: DeepSeek\n\n" + prompt
             expected = prompt.rstrip() + "\n"
             output_dir = root / "out"

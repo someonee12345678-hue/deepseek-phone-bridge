@@ -59,6 +59,24 @@ class BridgeError(RuntimeError):
     pass
 
 
+EDIT_BLOCK_INSTRUCTIONS = (
+    "Reply with edit blocks only. For every change write exactly:\n"
+    "FILE: <path from the FILES list>\n"
+    "<<<<<<< SEARCH\n"
+    "<lines copied exactly from the file, enough to be unique>\n"
+    "=======\n"
+    "<the new lines>\n"
+    ">>>>>>> REPLACE\n"
+    "Use one block per change; several blocks may name the same file. To create a new file, "
+    "leave the part between SEARCH and ======= empty. Put all blocks inside one code block. "
+    "Do not include prose, shell commands, or anything outside the code block."
+)
+# How many times a code reply that can't be applied is sent back to the chatbot, with the reason,
+# before the job is held for a person. Before 9 Dec 2026 such a job looped in "Recovery held".
+MAX_REASKS = 2
+APPLY_STAGE = "Validate or apply the saved patch"
+
+
 class PublishError(BridgeError):
     """A public-safe failure stage, without raw command output."""
 
@@ -566,7 +584,7 @@ def resume_interrupted_code_pr(repo_path: Path, response_path: Path, issue_numbe
     try:
         from patch_apply import APPLY_OPTIONS, load_patch
 
-        patch, _ = load_patch(response_path)
+        patch, _ = load_patch(response_path, root, pinned_head)
     except (ImportError, OSError, UnicodeError, ValueError) as exc:
         raise BridgeError("Recovery held: the saved patch cannot be verified.") from exc
     with tempfile.TemporaryDirectory(prefix="phone-bridge-recovery-") as directory:
@@ -749,11 +767,11 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
             report_code_state(repo, number, "failed", f"Failed to prepare job: {detail}")
             return
     if code_mode:
-        prompt = (
-            prompt.rstrip()
-            + "\n\nReturn exactly one fenced diff block marked diff, containing a standard Git unified diff. "
-            "Do not include prose, shell commands, or anything outside the diff block."
-        )
+        # Edit blocks, not diffs (9 Dec 2026): bridge #73's diff was rejected by git. The phone app
+        # saves this kind of reply as plain text, and patch_apply.py turns the blocks into a diff.
+        prompt = prompt.rstrip() + "\n\n" + EDIT_BLOCK_INSTRUCTIONS
+        if current.get("reask_note"):
+            prompt += "\n\n" + current["reask_note"]
     provider = (generic_data["provider"] if generic_data is not None else
                 "Claude" if title.startswith(("[Claude]", "[Claude-Code]")) else
                 "Qwen" if title.startswith(("[Qwen]", "[Qwen-Code]")) else "DeepSeek")
@@ -764,8 +782,16 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     if input_path.exists():
         existing = input_path.read_text(encoding="utf-8", errors="replace")
         if existing != expected:
-            print(f"Issue #{number}: local input name conflict; leaving it untouched.")
-            return
+            ours = (current.get("input") == input_name and current.get("prompt_sha256")
+                    == hashlib.sha256(existing.rstrip("\n").encode("utf-8")).hexdigest())
+            if not ours:
+                print(f"Issue #{number}: local input name conflict; leaving it untouched.")
+                return
+            # Our own older request for this issue, written before the instructions changed
+            # (9 Dec 2026: diffs -> edit blocks). Replace it so the chatbot gets the new one.
+            input_path.unlink()
+    if input_path.exists():
+        pass
     elif not (code_mode and response_path.is_file()):
         input_dir.mkdir(parents=True, exist_ok=True)
         fd, temp_name = tempfile.mkstemp(prefix=input_name + ".", dir=input_dir)
@@ -792,6 +818,7 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
         **({"publish_result": current["publish_result"]}
            if current.get("output") == response_path.name and "publish_result" in current else {}),
         **({"route": route} if routed else {}),
+        **({key_name: current[key_name] for key_name in ("reasks", "reask_note") if key_name in current}),
     }
     atomic_json(state_path, state)
     sent_path = output_dir / response_path.name.replace(".response.txt", ".sent")
@@ -815,6 +842,12 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
             comment_code_and_close(repo, number, pr_url, state, state_path, input_name)
             return
         if "apply_attempt" in job:
+            if str(job["apply_attempt"]).startswith(APPLY_STAGE):
+                # Nothing was committed, so there is nothing to recover: send it back, or hold it.
+                if not reask_after_rejected_reply(repo, number, job, state, state_path, input_dir,
+                                                  response_path, code_repo, job["apply_attempt"]):
+                    report_code_state(repo, number, "failed", job["apply_attempt"])
+                return
             if routed and route and route.get("target") != SMOKE_TARGET:
                 try:
                     pr_url, target_repo = resume_interrupted_code_pr(
@@ -858,6 +891,10 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
                 message += "\n\n" + "\n".join(exc.diagnostics)
             job["apply_attempt"] = message
             atomic_json(state_path, state)
+            if (isinstance(exc, PublishError) and str(exc) == APPLY_STAGE
+                    and reask_after_rejected_reply(repo, number, job, state, state_path, input_dir,
+                                                   response_path, code_repo, message)):
+                return
             report_code_state(repo, number, "failed", message)
             return
         job["publish_result"] = [pr_url, target_repo]
@@ -867,6 +904,48 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
         comment_code_and_close(repo, number, pr_url, state, state_path, input_name)
     else:
         comment_and_close(repo, number, prompt, input_name, response_path, state, state_path)
+
+def reask_after_rejected_reply(repo: str, number: int, job: dict, state: dict, state_path: Path,
+                               input_dir: Path, response_path: Path, code_repo: Path | None,
+                               reason: str) -> bool:
+    """Send a code reply that could not be applied back to the chatbot, with the reason.
+
+    Only when nothing was committed: the checkout is clean and still on its default branch.
+    Returns True when the request was sent again; False when the job must stay held.
+    """
+    reasks = int(job.get("reasks", 0))
+    if reasks >= MAX_REASKS or code_repo is None:
+        return False
+    try:
+        root = Path(git_output(code_repo, "rev-parse", "--show-toplevel")).resolve()
+        base = run_gh(["api", f"repos/{repo_slug_from_remote(root)}", "--jq", ".default_branch"])
+        if git_output(root, "branch", "--show-current") != base or git_output(root, "status", "--porcelain"):
+            return False
+    except (BridgeError, OSError, subprocess.SubprocessError):
+        return False
+    rejected = response_path.with_name(response_path.name.replace(".response.txt", f".rejected{reasks + 1}.txt"))
+    try:
+        response_path.replace(rejected)
+    except OSError:
+        return False
+    input_name = job.get("input")
+    if input_name:
+        (input_dir / input_name).unlink(missing_ok=True)
+    job["reasks"] = reasks + 1
+    job["reask_note"] = (
+        f"YOUR PREVIOUS REPLY COULD NOT BE APPLIED (try {reasks + 2} of {MAX_REASKS + 1}): "
+        f"{reason.strip()[:600]}\n"
+        "Copy every SEARCH part exactly from the FILES content above, then reply again with the full set of edit blocks."
+    )
+    job.pop("apply_attempt", None)
+    job.pop("recovery_attempt", None)
+    job["status"] = "reasked"
+    atomic_json(state_path, state)
+    report_code_state(repo, number, f"reasked-{reasks + 1}",
+                      f"The reply could not be applied, so it was sent back to the chatbot with the reason "
+                      f"(try {reasks + 2} of {MAX_REASKS + 1}): {reason.strip()[:300]}")
+    return True
+
 
 def process_apk_issue(issue, repo, owner, state, state_path, source, approved_head, update_folder=None):
     number = issue.get("number")
