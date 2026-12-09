@@ -110,6 +110,10 @@ public class MainActivity extends Activity {
     // /api/models listed only Qwen3.7-Plus and Qwen3.8-Max, so a Qwen4 entry that only the menu shows
     // was never a target. The placeholder below is replaced with the surveyed names.
     private static final String MENU_NAMES_PLACEHOLDER = "__PB_MENU_NAMES__";
+    // The model Micah picked by hand (or the app last confirmed), kept on the phone (0.6.3). The app
+    // never moves Qwen off a model at least as new as its target, and when it has to switch back it
+    // returns to this one (Micah, 9 Dec 16:14: "when I manually select qwen4 it doesn't ... stay").
+    private static final String PINNED_PLACEHOLDER = "__PB_PINNED__";
     private static final String QWEN_MODEL_SCRIPT = "(() => {" +
         "const vis=e=>!!(e&&e.getClientRects().length);" +
         "if(window.__pbModels===undefined){window.__pbModels='pending';" +
@@ -125,18 +129,24 @@ public class MainActivity extends Activity {
         "const ver=m=>{const x=(m.name+' '+m.id).match(/qwen[\\s-]*(\\d+(?:\\.\\d+)?)/i);return x?parseFloat(x[1]):0;};" +
         "const best=list.filter(m=>!/image|video|\\bvl\\b|omni|audio|tts|asr|realtime/i.test(m.name+' '+m.id))" +
         ".sort((a,b)=>(ver(b)-ver(a))||((/max/i.test(b.name)?1:0)-(/max/i.test(a.name)?1:0))||(a.name.length-b.name.length));" +
-        "const target=best.length?best[0].name:'';" +
+        "const verOf=n=>{const x=String(n||'').match(/qwen[\\s-]*(\\d+(?:\\.\\d+)?)/i);return x?parseFloat(x[1]):0;};" +
+        "const pinned=" + PINNED_PLACEHOLDER + ";" +
+        "let target=best.length?best[0].name:'';" +
+        "if(pinned&&verOf(pinned)>=verOf(target)) target=pinned;" +
         "const shown=[...document.querySelectorAll('button,[role=button],[role=combobox],span,div,p')]" +
         ".filter(e=>vis(e)&&e.children.length<=3).map(e=>norm(e.innerText)).filter(t=>t&&t.length<40);" +
         "const named=shown.map(t=>list.find(m=>norm(m.name)===t)).find(Boolean);" +
         "let current=named?named.name:'';" +
-        "if(!current) current=shown.find(t=>/^qwen[\\w .-]*$/i.test(t)&&t.length<30)||'';" +
+        "if(!current){const raw=[...document.querySelectorAll('button,[role=button],[role=combobox],span,div,p')]" +
+        ".filter(e=>vis(e)&&e.children.length<=3).map(e=>(e.innerText||'').replace(/\\s+/g,' ').trim())" +
+        ".find(t=>/^qwen[\\s-]*\\d[\\w .-]*$/i.test(t)&&t.length<30);current=raw||'';}" +
         "const toast=[...document.querySelectorAll('[role=alert],[class*=toast],[class*=notice],[class*=notification]')]" +
         ".filter(vis).map(e=>(e.innerText||'').replace(/\\s+/g,' ').trim()).filter(Boolean)[0]||'';" +
-        "const ok=target?norm(current)===norm(target):shown.some(t=>/^qwen[\\s-]*4/i.test(t));" +
+        "const ok=target?(norm(current)===norm(target)||(current&&verOf(current)>=verOf(target))):shown.some(t=>/^qwen[\\s-]*4/i.test(t));" +
+        "const pin=(current&&verOf(current)>0&&verOf(current)>=verOf(target))?current:'';" +
         "return JSON.stringify({wait:false,target:target||'a Qwen4 model',current,ok,checkable:!!(target&&current)," +
         "targetId:best.length?best[0].id:'',currentId:named?named.id:''," +
-        "canPick:!!(target&&current),toast:toast.slice(0,150),listed:list.length});})()";
+        "canPick:!!(target&&current),pin,toast:toast.slice(0,150),listed:list.length});})()";
     private static final String DIAGNOSTIC_SCRIPT = "(() => {" +
         "const vis=e=>!!(e&&e.getClientRects().length);" +
         "const c=[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(vis).slice(-1)[0];" +
@@ -1007,7 +1017,9 @@ public class MainActivity extends Activity {
             SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
             String menuNames = prefs.getString("qwen_menu_names", "[]");
             if (!menuNames.trim().startsWith("[")) menuNames = "[]";
-            web.evaluateJavascript(QWEN_MODEL_SCRIPT.replace(MENU_NAMES_PLACEHOLDER, menuNames), value -> {
+            String pinnedName = prefs.getString("qwen_pinned", "");
+            web.evaluateJavascript(QWEN_MODEL_SCRIPT.replace(MENU_NAMES_PLACEHOLDER, menuNames)
+                    .replace(PINNED_PLACEHOLDER, JSONObject.quote(pinnedName)), value -> {
                 if (active != job || !busy || web == null) return;
                 JSONObject state;
                 try { state = new JSONObject(parseString(value)); } catch (Exception e) { state = new JSONObject(); }
@@ -1026,8 +1038,12 @@ public class MainActivity extends Activity {
                     surveyQwenMenu(job, current, 0, deadline);
                     return;
                 }
+                String pin = state.optString("pin", "");
+                if (!pin.isEmpty() && !pin.equals(pinnedName)) {
+                    prefs.edit().putString("qwen_pinned", pin).apply();
+                }
                 if (state.optBoolean("ok", false)) {
-                    status("Qwen model checked: " + target + (modelReport.length() > 0 ? " (switched by the app)" : "")
+                    status("Qwen model checked: " + (pin.isEmpty() ? target : pin) + (modelReport.length() > 0 ? " (switched by the app)" : "")
                             + ". Sending " + job.name + "…");
                     submitJob(job);
                     return;
