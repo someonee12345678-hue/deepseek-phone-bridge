@@ -187,63 +187,83 @@ public class MainActivity extends Activity {
             );
             return insets;
         });
-        LinearLayout controls = new LinearLayout(this);
-        controls.setOrientation(LinearLayout.VERTICAL);
-        providerButton = new Button(this);
-        providerButton.setOnClickListener(v -> chooseProvider());
-        secondButton = new Button(this);
-        secondButton.setOnClickListener(v -> chooseSecond());
-        viewButton = new Button(this);
-        viewButton.setOnClickListener(v -> {
-            viewMode = (viewMode + 1) % (slots.size() + 1);
-            applyViewMode();
-            updateButtons();
-        });
-        Button folder = new Button(this); folder.setText("Choose prompts + replies folder");
-        folder.setOnClickListener(v -> pickTree(PICK_FOLDER));
-        Button retry = new Button(this); retry.setText("Retry held request(s)");
-        retry.setOnClickListener(v -> retryHeld());
-        runButton = new Button(this); runButton.setText("Start watching");
-        runButton.setOnClickListener(v -> toggleRun());
-        status = new TextView(this); status.setPadding(12, 8, 12, 8); status.setTextSize(14);
+        // Compact layout (0.5.8, 9 Dec 2026). Micah, 12:47: the chatbot pages were too small to see,
+        // "make menu for less used items". The top bar, one row of buttons and a short status line
+        // stay; everything else is in the More menu, and the pages get the rest of the screen.
         health = new TextView(this);
-        health.setPadding(24, 16, 24, 16);
-        health.setTextSize(15);
+        health.setPadding(20, 10, 20, 10);
+        health.setTextSize(13);
         health.setTextColor(0xFFFFFFFF);
         health.setBackgroundColor(0xFF616161);
         health.setText("Checking the bridge…");
         updateButton = new Button(this);
         updateButton.setVisibility(android.view.View.GONE);
         updateButton.setOnClickListener(v -> installUpdate());
+        viewButton = new Button(this);
+        viewButton.setOnClickListener(v -> {
+            viewMode = (viewMode + 1) % (slots.size() + 1);
+            applyViewMode();
+            updateButtons();
+        });
+        runButton = new Button(this); runButton.setText("Start watching");
+        runButton.setOnClickListener(v -> toggleRun());
+        Button more = new Button(this); more.setText("More ▾");
+        more.setOnClickListener(v -> showMoreMenu());
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.addView(viewButton, new LinearLayout.LayoutParams(0, -2, 1));
+        bar.addView(runButton, new LinearLayout.LayoutParams(0, -2, 1));
+        bar.addView(more, new LinearLayout.LayoutParams(0, -2, 1));
+        status = new TextView(this); status.setPadding(16, 4, 16, 4); status.setTextSize(12);
+        status.setMaxLines(3);
+        // Not on screen: their texts label the More menu, and showAccess() keeps them current.
+        providerButton = new Button(this);
+        secondButton = new Button(this);
         shellToggle = new Button(this);
         shellToggle.setText("Bots can use Termux: checking…");
-        shellToggle.setOnClickListener(v -> saveAccess(!shellEnabled, new java.util.ArrayList<>(allowedAccounts),
-                "Termux access for bots switched " + (shellEnabled ? "OFF" : "ON") + " in the app"));
         allowedButton = new Button(this);
         allowedButton.setText("Allowed accounts: …");
-        allowedButton.setOnClickListener(v -> editAllowedAccounts());
         accessLogView = new TextView(this);
-        accessLogView.setPadding(24, 8, 24, 8);
-        accessLogView.setTextSize(13);
         accessLogView.setText("Termux access log: none yet.");
-        Button reopen = new Button(this);
-        reopen.setText("Allow automatic reopening");
-        reopen.setOnClickListener(v -> startActivity(new Intent(
-                android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:" + getPackageName()))));
-        controls.addView(health);
-        controls.addView(updateButton);
-        controls.addView(viewButton);
-        controls.addView(reopen);
-        controls.addView(providerButton); controls.addView(secondButton);
-        controls.addView(folder); controls.addView(runButton); controls.addView(retry); controls.addView(status);
-        controls.addView(shellToggle); controls.addView(allowedButton); controls.addView(accessLogView);
-        ScrollView scroller = new ScrollView(this); scroller.addView(controls);
-        root.addView(scroller, new LinearLayout.LayoutParams(-1, -2));
+        root.addView(health, new LinearLayout.LayoutParams(-1, -2));
+        root.addView(updateButton, new LinearLayout.LayoutParams(-1, -2));
+        root.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+        root.addView(status, new LinearLayout.LayoutParams(-1, -2));
         webArea = new LinearLayout(this);
         webArea.setOrientation(LinearLayout.VERTICAL);
         root.addView(webArea, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
+    }
+
+    /** The less-used controls, one tap away. */
+    private void showMoreMenu() {
+        String[] items = {
+            providerButton.getText().toString(),
+            secondButton.getText().toString(),
+            "Choose prompts + replies folder",
+            "Retry held request(s)",
+            shellToggle.getText().toString(),
+            allowedButton.getText().toString(),
+            "Show the Termux access log",
+            "Allow automatic reopening",
+        };
+        new AlertDialog.Builder(this)
+            .setTitle("More")
+            .setItems(items, (dialog, which) -> {
+                if (which == 0) chooseProvider();
+                else if (which == 1) chooseSecond();
+                else if (which == 2) pickTree(PICK_FOLDER);
+                else if (which == 3) retryHeld();
+                else if (which == 4) saveAccess(!shellEnabled, new ArrayList<>(allowedAccounts),
+                        "Termux access for bots switched " + (shellEnabled ? "OFF" : "ON") + " in the app");
+                else if (which == 5) editAllowedAccounts();
+                else if (which == 6) new AlertDialog.Builder(this).setTitle("Termux access log")
+                        .setMessage(accessLogView.getText()).setPositiveButton("OK", null).show();
+                else startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + getPackageName())));
+            })
+            .setNegativeButton("Close", null)
+            .show();
     }
 
     /**
@@ -268,7 +288,7 @@ public class MainActivity extends Activity {
         secondButton.setText("Second chatbot (same time): " + (slots.size() > 1 ? slots.get(1).provider : "Off"));
         viewButton.setVisibility(slots.size() > 1 ? View.VISIBLE : View.GONE);
         if (slots.size() > 1) {
-            viewButton.setText("View: " + (viewMode == 0 ? "both" : slots.get(viewMode - 1).provider) + " (tap to switch)");
+            viewButton.setText("View: " + (viewMode == 0 ? "both" : slots.get(viewMode - 1).provider));
         }
     }
 
