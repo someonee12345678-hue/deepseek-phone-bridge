@@ -12,6 +12,10 @@ import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputConnectionWrapper;
+import android.view.inputmethod.TextAttribute;
 import android.webkit.WebChromeClient;
 import android.webkit.CookieManager;
 import android.webkit.WebResourceError;
@@ -42,11 +46,17 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
     private static final int PICK_FOLDER = 1;
     private static final long PAGE_RETRY_BASE_MS = 15_000L;
     private static final long PAGE_RETRY_MAX_MS = 120_000L;
+    private static final long PAGE_INPUT_GRACE_MS = 180_000L;
+    private static final long SIGN_IN_IDLE_MS = 600_000L;
+    private static final Pattern SIGN_IN_URL_KEYWORDS = Pattern.compile(
+            "sign[-_]?in|sign[-_]?up|log[-_]?in|register|verif(?:y|ication)|password|reset|account|captcha|oauth",
+            Pattern.CASE_INSENSITIVE);
     private boolean destroyed;
     private static final String PREFS = "agent_state";
     private static final String PROVIDER_DEEPSEEK = "DeepSeek";
@@ -742,6 +752,8 @@ public class MainActivity extends Activity {
         String provider;
         WebView web;
         boolean pageReady;
+        volatile long lastPageInput = -SIGN_IN_IDLE_MS;
+        long signInSeenAt = -1L;
         long lastQwenInput = -QWEN_INPUT_GRACE_MS;
         int qwenPageGeneration;
         boolean qwenRestoring;
@@ -841,6 +853,8 @@ public class MainActivity extends Activity {
             qwenModeOptions = new JSONArray();
             qwenPageState = new JSONObject();
             lastQwenInput = -QWEN_INPUT_GRACE_MS;
+            lastPageInput = -SIGN_IN_IDLE_MS;
+            signInSeenAt = -1L;
             handler.removeCallbacks(qwenInputTick);
             handler.removeCallbacks(qwenIdleTick);
             if (PROVIDER_QWEN.equals(provider)) handler.postDelayed(qwenIdleTick, QWEN_IDLE_INTERVAL_MS);
@@ -850,12 +864,55 @@ public class MainActivity extends Activity {
 
         void install(int index) {
             pageReady = false;
-            web = new WebView(MainActivity.this);
+            web = new WebView(MainActivity.this) {
+                @Override public InputConnection onCreateInputConnection(EditorInfo info) {
+                    InputConnection connection = super.onCreateInputConnection(info);
+                    if (connection == null) return null;
+                    // Soft keyboards can edit text without dispatching key events to the WebView.
+                    return new InputConnectionWrapper(connection, false) {
+                        @Override public boolean commitText(CharSequence text, int newCursorPosition) {
+                            lastPageInput = SystemClock.elapsedRealtime();
+                            return super.commitText(text, newCursorPosition);
+                        }
+
+                        @android.annotation.TargetApi(33)
+                        @Override public boolean commitText(CharSequence text, int newCursorPosition,
+                                                            TextAttribute attribute) {
+                            lastPageInput = SystemClock.elapsedRealtime();
+                            return super.commitText(text, newCursorPosition, attribute);
+                        }
+
+                        @Override public boolean setComposingText(CharSequence text, int newCursorPosition) {
+                            lastPageInput = SystemClock.elapsedRealtime();
+                            return super.setComposingText(text, newCursorPosition);
+                        }
+
+                        @android.annotation.TargetApi(33)
+                        @Override public boolean setComposingText(CharSequence text, int newCursorPosition,
+                                                                  TextAttribute attribute) {
+                            lastPageInput = SystemClock.elapsedRealtime();
+                            return super.setComposingText(text, newCursorPosition, attribute);
+                        }
+
+                        @Override public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+                            lastPageInput = SystemClock.elapsedRealtime();
+                            return super.deleteSurroundingText(beforeLength, afterLength);
+                        }
+
+                        @Override public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
+                            lastPageInput = SystemClock.elapsedRealtime();
+                            return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength);
+                        }
+                    };
+                }
+            };
             web.setOnTouchListener((view, event) -> {
+                lastPageInput = SystemClock.elapsedRealtime();
                 if (PROVIDER_QWEN.equals(provider)) qwenInput();
                 return false;
             });
             web.setOnKeyListener((view, key, event) -> {
+                lastPageInput = SystemClock.elapsedRealtime();
                 if (PROVIDER_QWEN.equals(provider)) qwenInput();
                 return false;
             });
@@ -1947,10 +2004,20 @@ public class MainActivity extends Activity {
 
         /**
          * Page watchdog, run with each health refresh: if the chatbot page is not ready while no request is
-         * running, reload it with growing gaps (15 s, 30 s, 60 s, then every 2 min). Returns a line for the
-         * health bar once the page has been missing for a minute, else null.
+         * running, reload it with growing gaps (15 s, 30 s, 60 s, then every 2 min). Pause during recent
+         * input or a sign-in flow. Return a health line during the pause or after a minute of load trouble.
          */
         String checkPage(long now) {
+            long elapsed = SystemClock.elapsedRealtime();
+            boolean signIn = isSignInUrl(web == null ? null : web.getUrl());
+            if (!signIn) signInSeenAt = -1L;
+            else if (signInSeenAt < 0) signInSeenAt = elapsed;
+            boolean signInProtected = signIn && elapsed - Math.max(signInSeenAt, lastPageInput) < SIGN_IN_IDLE_MS;
+            boolean recentInput = elapsed - lastPageInput < PAGE_INPUT_GRACE_MS;
+            if (signInProtected || (web != null && !pageReady && recentInput)) {
+                pageNotReadySince = 0;
+                return provider + ": sign-in page open; not reloading while you use it.";
+            }
             if (busy || pendingFresh != null || (web != null && pageReady)) {
                 pageNotReadySince = 0;
                 return null;
@@ -1969,6 +2036,15 @@ public class MainActivity extends Activity {
                     + "; reloading by itself (try " + pageRetries + ")"
                     + (lastPageError.isEmpty() ? "" : ". Last error: " + lastPageError) + ".";
         }
+    }
+
+    private static boolean isSignInUrl(String url) {
+        if (url == null) return false;
+        Uri uri = Uri.parse(url);
+        String host = uri.getHost();
+        String path = uri.getPath();
+        return (host != null && SIGN_IN_URL_KEYWORDS.matcher(host).find())
+                || (path != null && SIGN_IN_URL_KEYWORDS.matcher(path).find());
     }
 
     private static final String PATCH_COMPLETENESS_SCRIPT =
@@ -2235,19 +2311,22 @@ public class MainActivity extends Activity {
         int level = result.level;
         List<String> pageLines = new ArrayList<>();
         int pageLevel = BridgeHealth.GREEN;
+        int firstPageProblem = -1;
         for (ChatSlot slot : slots) {
             String line = slot.checkPage(now);
             if (line == null) continue;
             pageLines.add(line);
+            if (slot.pageNotReadySince == 0) continue;
+            if (firstPageProblem < 0) firstPageProblem = pageLines.size() - 1;
             int lineLevel = now - slot.pageNotReadySince > 5 * 60_000L ? BridgeHealth.RED : BridgeHealth.AMBER;
             pageLevel = Math.max(pageLevel, lineLevel);
         }
         String text;
         if (!pageLines.isEmpty() && pageLevel > level) {
             level = pageLevel;
-            text = (pageLevel == BridgeHealth.RED ? "🔴 Bridge problem: " : "🟠 Bridge: ") + pageLines.get(0)
+            text = (pageLevel == BridgeHealth.RED ? "🔴 Bridge problem: " : "🟠 Bridge: ") + pageLines.remove(firstPageProblem)
                     + "\n" + String.join("\n", result.lines);
-            for (int i = 1; i < pageLines.size(); i++) text = text + "\n" + pageLines.get(i);
+            for (String line : pageLines) text = text + "\n" + line;
         } else {
             text = result.text();
             for (String line : pageLines) text = text + "\n" + line;
