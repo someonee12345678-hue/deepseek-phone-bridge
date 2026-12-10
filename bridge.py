@@ -48,7 +48,7 @@ MAX_FILES = 32
 POLL_SECONDS_DEFAULT = 20
 POLL_BACKOFF_MAX_SECONDS = 300
 HANDOFF_INTERVAL_SECONDS = 60
-DEEPSEEK_RESUME_AT = 1797480780  # 16 Dec 2026, 21:13 Vancouver (17 Dec 04:13 UTC)
+DEEPSEEK_RESUME_AT = 1797484380  # 16 Dec 2026, 21:13 Vancouver, later reading (UTC-8): 17 Dec 05:13 UTC
 # Heartbeat for the Folder Agent's red / amber / green bar (5 Dec 2026). Written into the shared
 # folder after every GitHub check. It is not a .txt file, so the app never takes it as a prompt.
 STATUS_FILE = "bridge-status.json"
@@ -865,7 +865,7 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
             if target is None:
                 report_code_state(repo, number, "invalid-target", "No valid TARGET line")
                 return
-            if provider == "DeepSeek" and target == f"{TARGET_OWNER}/Opencode-":
+            if provider == "DeepSeek" and target in {f"{TARGET_OWNER}/Opencode-", f"{TARGET_OWNER}/uclrcde"}:
                 report_code_state(repo, number, "blocked-content", DEEPSEEK_LEGAL_BLOCK)
                 return
             if current.get("route"):

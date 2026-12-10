@@ -31,7 +31,7 @@ LEGAL_TERMS = re.compile(
     r"attorneys?|lawyers?|paralegals?|judges?|judicial|jurisprudence|statutes?|statutory|"
     r"plaintiffs?|defendants?|prosecut\w*|subpoenas?|affidavits?|indictments?|"
     r"legislation|ordinances?|jurisdiction|contracts?|torts?|arbitration|"
-    r"legaltech|legalese|civil[\W_]+rights|criminal[\W_]+charges)\b",
+    r"legaltech|legalese|civil[\W_]+rights|criminal[\W_]+charges|uclrcde|canlii|tribunals?|self[\W_]*represented)\b",
     re.IGNORECASE,
 )
 

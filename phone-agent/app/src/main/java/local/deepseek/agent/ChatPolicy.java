@@ -5,7 +5,7 @@ import java.util.regex.Pattern;
 
 final class ChatPolicy {
     static final long HANDOFF_INTERVAL_MS = 60_000;
-    static final long DEEPSEEK_RESUME_AT = 1797480780000L;  // 16 Dec 2026, 21:13 Vancouver (UTC-7)
+    static final long DEEPSEEK_RESUME_AT = 1797484380000L;  // 16 Dec 2026, 21:13 Vancouver; uses the later reading (UTC-8, 17 Dec 05:13 UTC) to be safe
 
     // Inspect visible site notices, excluding message and composer contents.
     static final String WARNING_CHECK =
@@ -18,7 +18,7 @@ final class ChatPolicy {
             + "attorneys?|lawyers?|paralegals?|judges?|judicial|jurisprudence|statutes?|statutory|"
             + "plaintiffs?|defendants?|prosecut\\w*|subpoenas?|affidavits?|indictments?|"
             + "legislation|ordinances?|jurisdiction|contracts?|torts?|arbitration|"
-            + "legaltech|legalese|civil[\\W_]+rights|criminal[\\W_]+charges)\\b",
+            + "legaltech|legalese|civil[\\W_]+rights|criminal[\\W_]+charges|uclrcde|canlii|tribunals?|self[\\W_]*represented)\\b",
             Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CHARACTER_CLASS);
 
     static boolean containsLegalTerms(String text) {
