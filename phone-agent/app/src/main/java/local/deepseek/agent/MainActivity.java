@@ -132,7 +132,6 @@ public class MainActivity extends Activity {
         "[data-message-author-role],[data-role=user],[data-role=assistant],[data-testid*=message],[class*=user-message],[class*=assistant-message]," +
         "[class*=message-content],[class*=chat-message],[class*=markdown],[class*=chat-history],.chat-user,.chat-assistant," +
         "[class*=account],[class*=profile],[class*=avatar],[class*=user-menu],[data-testid*=account],[data-testid*=profile]');" +
-        "const text=e=>(e.innerText||'').trim();" +
         "const controls='button,[role=button],[role=combobox],select,[aria-haspopup]," +
         "[class*=model-select],[class*=mode-select],[class*=model-switch],[class*=model-name],[class*=model-label],[class*=model-picker],[class*=model-trigger]';" +
         "const modes='.mode-select-open,[class*=mode-select]';" +
@@ -144,9 +143,32 @@ public class MainActivity extends Activity {
         "const model=()=>shown(controls)" +
         ".filter(e=>!e.closest(menuItems+', [role=listbox],[role=menu]'))" +
         ".map(e=>lines(e).find(modelLabel)).find(Boolean)||'';" +
-        "const modeControl=()=>shown('.mode-select-open')[0]||shown(modes)" +
-        ".find(e=>!e.closest(menuItems)&&lines(e).some(modeLabel));" +
-        "const mode=()=>{const e=modeControl();return e?lines(e).find(modeLabel)||'':'';};";
+        "const modeControl=()=>shown('.mode-select-open')[0]||shown(modes).find(e=>" +
+        "!e.closest(menuItems+', [role=menu],[role=listbox]')&&!e.matches('[class*=menu],[class*=dropdown]'));" +
+        "const modeAttrs=e=>Object.fromEntries([...e.attributes].filter(a=>" +
+        "/^(aria-label|title|aria-pressed|aria-checked|aria-selected|data-[a-z0-9_-]+)$/.test(a.name))" +
+        ".sort((a,b)=>a.name.localeCompare(b.name)).slice(0,10).map(a=>[a.name,a.value.trim().slice(0,60)]));" +
+        "const modeIcons=e=>[...e.querySelectorAll('svg,i,span')].filter(vis).slice(0,8);" +
+        "const modeNodes=e=>[...new Set([e,...modeIcons(e),...e.querySelectorAll(modes)])].filter(vis).slice(0,12);" +
+        "const modeName=e=>lines(e).find(modeLabel)||modeIcons(e).flatMap(n=>lines(n)).find(modeLabel)||'';" +
+        "const slug=t=>t.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');" +
+        "const modeIdentity=(e,control=false)=>{const nodes=modeNodes(e), label=modeName(e);" +
+        "const attrs=nodes.flatMap(n=>Object.entries(modeAttrs(n)));" +
+        "const tokens=nodes.flatMap(n=>[...n.classList]).concat(attrs" +
+        ".filter(([k,v])=>!/^aria-(pressed|checked|selected)$/.test(k)&&/^[a-z0-9 _-]{1,60}$/i.test(v)).map(([,v])=>v));" +
+        "const named=label||tokens.map(t=>t.replace(/([a-z])([A-Z])/g,'$1 $2')" +
+        ".replace(/[-_]+/g,' ').replace(/\\b(mode|select|option|icon|active|selected)\\b/gi,' ').replace(/\\s+/g,' ').trim())" +
+        ".find(modeLabel);" +
+        "if(named)return 'icon:'+slug(named.replace(/ mode$/i,''));" +
+        "const bits=[...new Set(tokens.map(slug).filter(t=>t&&!/^(?:(?:mode|select|open|closed|option|dropdown|menu|icon|item|active|selected|checked|trigger|wrapper|true|false)(?:-|$))+$/.test(t)))].sort();" +
+        "const states=attrs.filter(([k,v])=>/^aria-(pressed|checked|selected)$/.test(k)&&/^(true|false)$/.test(v));" +
+        "const state=[...new Set(states.map(([k,v])=>k+'='+v))].sort().join('.');" +
+        "return bits.length?'icon:'+bits.join('.').slice(0,140)+(control&&state?'|'+state:'')" +
+        ":state?'state:'+state:'';};" +
+        "const mode=()=>{const e=modeControl();if(!e)return {key:'',label:''};" +
+        "const raw=modeIdentity(e,true), cached=(window.__pbModeOptions||[]).find(o=>o.controlKey===raw)" +
+        "||(window.__pbModeOptions||[]).find(o=>o.key===raw);" +
+        "return {key:cached?.key||raw,label:modeName(e)||cached?.label||''};};";
 
     private static final String QWEN_CURRENT_SCRIPT = "(() => {const vis=e=>!!(e&&e.getClientRects().length);" +
         QWEN_CONTROLS_JS + "return model();})()";
@@ -176,35 +198,64 @@ public class MainActivity extends Activity {
                 "const cls=[...e.classList].filter(c=>/^(?=.{1,40}$)(?:[a-z]*[-_])*(?:model|mode|select|selector|trigger|button|btn|control|header|toolbar|toggle|input|wrapper|open|closed|active)(?:[-_][a-z]{1,12}){0,3}$/i.test(c))" +
                 ".slice(0,3).join(' ').slice(0,80);" +
                 "if(!label&&!cls)continue;const item={label,tag:e.tagName.toLowerCase(),class:cls};" +
+                "if(e.matches(modes)){item.attributes=modeAttrs(e);item.icon_classes=modeIcons(e)" +
+                ".map(n=>(n.getAttribute('class')||'').slice(0,80)).filter(Boolean);}" +
                 "const key=JSON.stringify(item);if(seen.has(key))continue;seen.add(key);header.push(item);" +
                 "if(header.length===15)break;}" +
-                "const modeMenu=shown('[class*=mode-menu],[class*=mode-dropdown],'+menuItems)" +
-                ".some(e=>e!==modeControl()&&lines(e).some(modeLabel))" +
+                "const modeMenu=shown('[class*=mode-menu],[class*=mode-dropdown],[class*=mode-option],[class*=mode-item]')" +
+                ".some(e=>e!==modeControl()&&!!modeIdentity(e))" +
                 "||!!(modeControl()&&modeControl().closest('[aria-expanded=true]'));" +
-                "return JSON.stringify({current:model(),mode:mode(),header,notice,limited:!!limit," +
+                "const m=mode();return JSON.stringify({current:model(),mode:m.label,mode_key:m.key,header,notice,limited:!!limit," +
                 "skip:menu||modeMenu?'menu open':draft?'draft text':" +
                 "shown('button,[role=button]').some(e=>lines(e).some(t=>/^stop(?: generating| response)?$/i.test(t)))" +
                 "?'busy':''});})()";
     }
 
-    private static final String QWEN_MODE_OPTIONS =
-        "[role=listbox] *,[role=menu] *,[class*=mode-menu] *,[class*=mode-dropdown] *," +
-        "button,[role=button],[class*=mode-select] *,li,span,div";
+    private static final String QWEN_MODE_OPTIONS_JS =
+        "const candidates=menuItems+',[role=listbox] *,[role=menu] *,[class*=mode-menu] *,'+" +
+        "'[class*=mode-dropdown] *,[class*=mode-select] *,button,[role=button],li,span,div';" +
+        "const selected=e=>[e,...e.querySelectorAll('[aria-selected],[aria-checked],[aria-pressed],[class*=selected],[class*=active],[class*=checked]')].some(n=>vis(n)&&(['aria-selected','aria-checked','aria-pressed']" +
+        ".some(a=>n.getAttribute(a)==='true')||[...n.classList].some(c=>/(^|[-_])(active|selected|checked)$/.test(c))));" +
+        "const modeOptions=()=>{const session=window.__pbModeSession;if(!session)return [];" +
+        "const control=modeControl();" +
+        "const fresh=shown(candidates).filter(e=>!session.before.has(e)&&!e.contains(session.control)" +
+        "&&!(control&&e.contains(control)));" +
+        "const explicit=menuItems+',button,[role=button],li';" +
+        "const rows=fresh.filter(e=>e.matches(explicit)||(modeName(e)&&!e.closest(explicit))" +
+        "||(e.parentElement&&fresh.includes(e.parentElement)&&e.matches('div,span')" +
+        "&&e.childElementCount>0&&e.childElementCount===modeIcons(e).filter(n=>n.parentElement===e).length));" +
+        "return rows.filter(e=>!rows.some(r=>r!==e&&r.contains(e)))" +
+        ".map(e=>{const label=modeName(e)||lines(e).find(t=>/^[\\p{L}][\\p{L}\\p{N} -]{0,39}$/u.test(t))||'';" +
+        "return {e,key:modeIdentity(e)||(label?'label:'+label.toLowerCase():''),label,selected:selected(e)};})" +
+        ".filter(o=>o.key).slice(0,12);};" +
+        "const closeMode=()=>{const session=window.__pbModeSession;delete window.__pbModeSession;" +
+        "if(!session)return;const control=session.control.isConnected?session.control:modeControl();" +
+        "if(control&&vis(control))control.click();" +
+        "else document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',bubbles:true}));};";
 
     private static final String QWEN_MODE_OPEN_SCRIPT =
-        "(() => {const vis=e=>!!(e&&e.getClientRects().length);" + QWEN_CONTROLS_JS +
-        "const e=modeControl();if(!e)return false;" +
-        "window.__pbModeVisible=new Set(shown(menuItems+','+" + JSONObject.quote(QWEN_MODE_OPTIONS) + "));" +
-        "e.click();return true;})()";
+        "(() => {const vis=e=>!!(e&&e.getClientRects().length);" + QWEN_CONTROLS_JS + QWEN_MODE_OPTIONS_JS +
+        "const control=modeControl();if(!control)return false;" +
+        "window.__pbModeSession={control,before:new Set(shown(candidates)),key:modeIdentity(control,true)};" +
+        "control.click();return true;})()";
+
+    private static final String QWEN_MODE_SURVEY_SCRIPT =
+        "(() => {const vis=e=>!!(e&&e.getClientRects().length);" + QWEN_CONTROLS_JS + QWEN_MODE_OPTIONS_JS +
+        "const options=modeOptions().map(({key,label,selected})=>({key,label,selected}));" +
+        "const picked=options.filter(o=>o.selected);" +
+        "const raw=window.__pbModeSession?.key;" +
+        "for(const option of options){const old=(window.__pbModeOptions||[]).find(o=>o.key===option.key);" +
+        "if(old?.controlKey&&old.controlKey!==raw)option.controlKey=old.controlKey;}" +
+        "if(raw&&picked.length===1)picked[0].controlKey=raw;" +
+        "if(options.length)window.__pbModeOptions=options;closeMode();return JSON.stringify({options});})()";
 
     private static String qwenModePickScript(String pick) {
-        return "(() => {const vis=e=>!!(e&&e.getClientRects().length);" + QWEN_CONTROLS_JS +
-                "const target=" + JSONObject.quote(pick) + ", control=modeControl();" +
-                "const before=window.__pbModeVisible;delete window.__pbModeVisible;if(!before)return false;" +
-                "const options=shown(menuItems+','+" + JSONObject.quote(QWEN_MODE_OPTIONS) + ")" +
-                ".filter(e=>!before.has(e)&&e!==control&&(!control||!e.contains(control))&&text(e)===target);" +
-                "const option=options.find(e=>e.matches(menuItems+',button,[role=button],li'))||options.pop();" +
-                "if(!option)return false;option.click();return true;})()";
+        return "(() => {const vis=e=>!!(e&&e.getClientRects().length);" + QWEN_CONTROLS_JS + QWEN_MODE_OPTIONS_JS +
+                "const target=" + JSONObject.quote(pick) + ";" +
+                "const cached=(window.__pbModeOptions||[]).find(o=>o.controlKey===target);" +
+                "const matches=modeOptions().filter(o=>o.key===(cached?.key||target.split('|')[0]));" +
+                "if(matches.length!==1){closeMode();return false;}" +
+                "delete window.__pbModeSession;matches[0].e.click();return true;})()";
     }
 
     private static final long QWEN_IDLE_INTERVAL_MS = 20_000L;
@@ -699,6 +750,7 @@ public class MainActivity extends Activity {
         String qwenObserved = "";
         String qwenModeObserved = "";
         JSONObject qwenPageState = new JSONObject();
+        JSONArray qwenModeOptions = new JSONArray();
         String qwenSkip = "";
         String qwenRestoreKind = "";
         String qwenRestorePick = "";
@@ -786,6 +838,7 @@ public class MainActivity extends Activity {
             qwenReopenTarget = "";
             qwenObserved = "";
             qwenModeObserved = "";
+            qwenModeOptions = new JSONArray();
             qwenPageState = new JSONObject();
             lastQwenInput = -QWEN_INPUT_GRACE_MS;
             handler.removeCallbacks(qwenInputTick);
@@ -1098,10 +1151,8 @@ public class MainActivity extends Activity {
                     JSONObject state = new JSONObject(json);
                     if (observeQwen) {
                         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-                        try { qwenPageState.put("mode", state.optString("mode")); }
-                        catch (org.json.JSONException e) { throw new IllegalStateException(e); }
                         observeQwenModel(prefs, state.optString("current"), state);
-                        observeQwenChoice(prefs, false, prefs.getString("qwen_mode_pick", ""), state.optString("mode"), state);
+                        observeQwenMode(prefs, state);
                     }
                     String answer = state.optString("answer", "").trim();
                     boolean generating = state.optBoolean("generating", true);
@@ -1242,11 +1293,13 @@ public class MainActivity extends Activity {
                 data.put("app_version", getPackageManager().getPackageInfo(getPackageName(), 0).versionName);
                 data.put("provider", PROVIDER_QWEN);
                 data.put("model_pick", qwenModelPick(prefs));
-                data.put("mode_pick", prefs.getString("qwen_mode_pick", ""));
+                data.put("mode_pick", qwenModePick(prefs));
                 data.put("model_label", qwenPageState.optString("current"));
                 data.put("mode_label", qwenPageState.optString("mode"));
+                data.put("mode_key", qwenPageState.optString("mode_key"));
+                data.put("mode_options", qwenModeOptions);
                 data.put("model_readable", !qwenPageState.optString("current").isEmpty());
-                data.put("mode_readable", !qwenPageState.optString("mode").isEmpty());
+                data.put("mode_readable", !qwenPageState.optString("mode_key").isEmpty());
                 data.put("last_idle_skip", qwenSkip);
                 String attempt = prefs.getString("qwen_last_restore", "");
                 data.put("last_restore", attempt.isEmpty() ? JSONObject.NULL : new JSONObject(attempt));
@@ -1281,6 +1334,28 @@ public class MainActivity extends Activity {
             observeQwenChoice(prefs, true, qwenModelPick(prefs), current, state);
         }
 
+        String qwenModePick(SharedPreferences prefs) {
+            String pick = prefs.getString("qwen_mode_pick", "");
+            if (pick.isEmpty() || pick.contains(":")) return pick;
+            // Older versions saved the visible label.
+            return "icon:" + pick.toLowerCase(Locale.ROOT).replaceFirst(" mode$", "")
+                    .replaceAll("[^a-z0-9]+", "-");
+        }
+
+        void observeQwenMode(SharedPreferences prefs, JSONObject state) {
+            String key = state.optString("mode_key");
+            try {
+                qwenPageState.put("mode_key", key);
+                qwenPageState.put("mode", state.optString("mode"));
+            } catch (org.json.JSONException e) { throw new IllegalStateException(e); }
+            String pick = qwenModePick(prefs);
+            if (pick.isEmpty() && !key.isEmpty()) {
+                prefs.edit().putString("qwen_mode_pick", key).apply();
+                pick = key;
+            }
+            observeQwenChoice(prefs, false, pick, key, state);
+        }
+
         void observeQwenChoice(SharedPreferences prefs, boolean model, String pick, String current, JSONObject state) {
             String kind = model ? "model" : "mode";
             long now = System.currentTimeMillis();
@@ -1288,7 +1363,7 @@ public class MainActivity extends Activity {
                 String key = "qwen_unreadable_" + kind;
                 if (now - prefs.getLong(key, 0) >= QWEN_RESTORE_WINDOW_MS) {
                     prefs.edit().putLong(key, now).apply();
-                    qwenEvent(prefs, "couldn't read the " + kind + " label");
+                    qwenEvent(prefs, "couldn't read the " + kind + (model ? " label" : " key"));
                 }
                 return;
             }
@@ -1307,7 +1382,8 @@ public class MainActivity extends Activity {
             if (previous.isEmpty() || sameQwenChoice(kind, previous, current)) return;
             if (!qwenInputQuiet()) {
                 prefs.edit().putString(model ? "qwen_pinned" : "qwen_mode_pick", current).apply();
-                qwenEvent(prefs, "Owner picked " + kind + " " + current);
+                qwenEvent(prefs, "Owner picked " + kind + " " + (model ? current : state.optString("mode").isEmpty()
+                        ? current : state.optString("mode")));
             } else {
                 if (state.optBoolean("limited") && now >= prefs.getLong("qwen_limit_until", 0)) {
                     prefs.edit().putLong("qwen_limit_until", now + QWEN_LIMIT_COOLDOWN_MS)
@@ -1334,14 +1410,14 @@ public class MainActivity extends Activity {
                 if (!samePage.getAsBoolean() || qwenRestoring) return;
                 JSONObject state = qwenState(value);
                 qwenPageState = state;
-                String seen = state.optString("current"), mode = state.optString("mode");
+                String seen = state.optString("current"), mode = state.optString("mode_key");
                 String skip = state.optString("skip");
                 qwenSkip = !qwenInputQuiet() ? "touched" : skip;
                 if (!"menu open".equals(skip)) {
                     observeQwenModel(prefs, seen, state);
-                    observeQwenChoice(prefs, false, prefs.getString("qwen_mode_pick", ""), mode, state);
+                    observeQwenMode(prefs, state);
                 }
-                String pick = qwenModelPick(prefs), modePick = prefs.getString("qwen_mode_pick", "");
+                String pick = qwenModelPick(prefs), modePick = qwenModePick(prefs);
                 if (qwenSkip.isEmpty()) {
                     if (seen.isEmpty() || mode.isEmpty()) qwenSkip = "unreadable";
                     else if (pick.isEmpty() || modePick.isEmpty()) qwenSkip = "no pick";
@@ -1357,8 +1433,7 @@ public class MainActivity extends Activity {
                     }
                     return false;
                 };
-                if (startQwenRestore(prefs, "model", seen, pick, allowed)) return;
-                startQwenRestore(prefs, "mode", mode, modePick, allowed);
+                startIdleQwenModelRestore(prefs, seen, pick, allowed);
             });
         }
 
@@ -1384,23 +1459,23 @@ public class MainActivity extends Activity {
             return style;
         }
 
-        boolean startQwenRestore(SharedPreferences prefs, String kind, String seen, String pick,
-                                 BooleanSupplier allowed) {
-            if (seen.isEmpty() || pick.isEmpty() || sameQwenChoice(kind, seen, pick)) return false;
+        void startIdleQwenModelRestore(SharedPreferences prefs, String seen, String pick, BooleanSupplier allowed) {
+            int style = beginQwenRestore(prefs, "model", seen, pick);
+            if (style < 0) return;
+            switchModelOnce(null, seen, pick, style, allowed, () ->
+                web.evaluateJavascript(MENU_CLOSE_SCRIPT, closed ->
+                    finishIdleQwenRestore(prefs, pick, allowed, System.currentTimeMillis() + QWEN_MODEL_LIST_TIMEOUT_MS)));
+        }
+
+        int beginQwenRestore(SharedPreferences prefs, String kind, String seen, String pick) {
+            if (seen.isEmpty() || pick.isEmpty() || sameQwenChoice(kind, seen, pick)) return -1;
             int style = reserveQwenRestore(prefs, kind);
-            if (style < 0) return false;
+            if (style < 0) return -1;
             qwenRestoring = true;
             qwenRestoreKind = kind;
             qwenRestorePick = pick;
             qwenRestoreResult(prefs, kind, pick, "attempt " + (style + 1) + " started");
-            if (kind.equals("model")) {
-                switchModelOnce(null, seen, pick, style, allowed, () ->
-                    web.evaluateJavascript(MENU_CLOSE_SCRIPT, closed ->
-                        finishIdleQwenRestore(prefs, pick, allowed, System.currentTimeMillis() + QWEN_MODEL_LIST_TIMEOUT_MS)));
-            } else {
-                restoreQwenMode(prefs, pick, allowed);
-            }
-            return true;
+            return style;
         }
 
         void qwenRestoreResult(SharedPreferences prefs, String kind, String pick, String result) {
@@ -1415,29 +1490,30 @@ public class MainActivity extends Activity {
             qwenEvent(prefs, "Restore " + kind + " " + pick + ": " + result);
         }
 
-        void restoreQwenMode(SharedPreferences prefs, String pick, BooleanSupplier allowed) {
+        void restoreQwenMode(SharedPreferences prefs, String pick, BooleanSupplier allowed, Runnable next) {
             web.evaluateJavascript(QWEN_MODE_OPEN_SCRIPT, opened -> {
                 if (!allowed.getAsBoolean()) return;
                 if (!"true".equals(opened)) {
                     qwenRestoring = false;
                     qwenRestoreResult(prefs, "mode", pick, "control unavailable");
+                    next.run();
                     return;
                 }
                 handler.postDelayed(() -> {
                     if (!allowed.getAsBoolean()) return;
                     web.evaluateJavascript(qwenModePickScript(pick), clicked -> {
                         if (!allowed.getAsBoolean()) return;
-                        if (!"true".equals(clicked)) web.evaluateJavascript(MENU_CLOSE_SCRIPT, null);
                         handler.postDelayed(() -> {
                             if (!allowed.getAsBoolean()) return;
                             web.evaluateJavascript(qwenObservationScript(), value -> {
                                 if (!allowed.getAsBoolean()) return;
                                 qwenPageState = qwenState(value);
-                                String current = qwenPageState.optString("mode");
+                                String current = qwenPageState.optString("mode_key");
                                 qwenRestoring = false;
                                 if (current.equalsIgnoreCase(pick)) qwenModeObserved = current;
                                 qwenRestoreResult(prefs, "mode", pick, current.equalsIgnoreCase(pick)
                                         ? "restored" : "true".equals(clicked) ? "still different or unreadable" : "option unavailable");
+                                next.run();
                             });
                         }, 600);
                     });
@@ -1491,9 +1567,76 @@ public class MainActivity extends Activity {
                 qwenPageState = state;
                 if (!"menu open".equals(state.optString("skip"))) {
                     observeQwenModel(prefs, state.optString("current"), state);
-                    observeQwenChoice(prefs, false, prefs.getString("qwen_mode_pick", ""), state.optString("mode"), state);
+                    observeQwenMode(prefs, state);
                 }
                 next.run();
+            });
+        }
+
+        void surveyQwenMode(WatchService.Job job, Runnable next) {
+            SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+            WebView page = web;
+            int generation = qwenPageGeneration;
+            BooleanSupplier sameJob = () -> !destroyed && web == page && pageReady && busy
+                    && active == job && PROVIDER_QWEN.equals(provider) && qwenPageGeneration == generation;
+            page.evaluateJavascript(qwenObservationScript(), value -> {
+                if (!sameJob.getAsBoolean()) return;
+                qwenPageState = qwenState(value);
+                if ("menu open".equals(qwenPageState.optString("skip"))) {
+                    next.run();
+                    return;
+                }
+                qwenModeOptions = new JSONArray();
+                page.evaluateJavascript(QWEN_MODE_OPEN_SCRIPT, opened -> {
+                    if (!sameJob.getAsBoolean()) return;
+                    if (!"true".equals(opened)) {
+                        finishQwenModeSurvey(prefs, sameJob, next);
+                        return;
+                    }
+                    handler.postDelayed(() -> {
+                        if (!sameJob.getAsBoolean()) return;
+                        page.evaluateJavascript(QWEN_MODE_SURVEY_SCRIPT, surveyedMode -> {
+                            if (!sameJob.getAsBoolean()) return;
+                            JSONArray options = qwenState(surveyedMode).optJSONArray("options");
+                            if (options != null) {
+                                qwenModeOptions = options;
+                                String pick = qwenModePick(prefs);
+                                for (int i = 0; i < options.length(); i++) {
+                                    JSONObject option = options.optJSONObject(i);
+                                    if (option == null) continue;
+                                    String raw = option.optString("controlKey");
+                                    if (raw.isEmpty()) continue;
+                                    String key = option.optString("key");
+                                    if (raw.equals(qwenModeObserved)) qwenModeObserved = key;
+                                    if (raw.equals(pick)) prefs.edit().putString("qwen_mode_pick", key).apply();
+                                }
+                            }
+                            finishQwenModeSurvey(prefs, sameJob, next);
+                        });
+                    }, 500);
+                });
+            });
+        }
+
+        void finishQwenModeSurvey(SharedPreferences prefs, BooleanSupplier sameJob, Runnable next) {
+            web.evaluateJavascript(qwenObservationScript(), value -> {
+                if (!sameJob.getAsBoolean()) return;
+                qwenPageState = qwenState(value);
+                observeQwenMode(prefs, qwenPageState);
+                writeQwenDiagnostics(prefs);
+                BooleanSupplier allowed = () -> {
+                    if (sameJob.getAsBoolean()) return true;
+                    qwenRestoring = false;
+                    return false;
+                };
+                String pick = qwenModePick(prefs);
+                if (qwenInputQuiet() && qwenPageState.optString("skip").isEmpty()
+                        && System.currentTimeMillis() >= prefs.getLong("qwen_limit_until", 0)
+                        && beginQwenRestore(prefs, "mode", qwenPageState.optString("mode_key"), pick) >= 0) {
+                    restoreQwenMode(prefs, pick, allowed, next);
+                } else {
+                    next.run();
+                }
             });
         }
 
@@ -1539,12 +1682,14 @@ public class MainActivity extends Activity {
                     return;
                 }
                 if (state.optBoolean("ok", false)) {
-                    qwenModelChecked = true;
                     if (!state.optString("observed").isEmpty()) qwenObserved = state.optString("observed");
                     status("Qwen model checked: " + (current.isEmpty() ? target : current)
                             + (pinnedName.isEmpty() ? "" : " (your pick)")
                             + (modelReport.length() > 0 ? ", switched back by the app" : "") + ". Sending " + job.name + "…");
-                    submitJob(job);
+                    surveyQwenMode(job, () -> {
+                        qwenModelChecked = true;
+                        submitJob(job);
+                    });
                     return;
                 }
                 if (!state.optBoolean("checkable", false) && !pinnedName.isEmpty()) {
@@ -1557,7 +1702,7 @@ public class MainActivity extends Activity {
                 if (!state.optBoolean("checkable", false)) {
                     // No model list or no model name on screen: nothing to compare, so don't block the job.
                     status("Couldn't read Qwen's model name; sending " + job.name + " anyway.");
-                    submitJob(job);
+                    surveyQwenMode(job, () -> submitJob(job));
                     return;
                 }
                 if (modelTries < 3) {
@@ -1877,7 +2022,7 @@ public class MainActivity extends Activity {
             (observeQwen ? "const vis=e=>!!(e&&e.getClientRects().length);" + QWEN_NOTICE_JS + QWEN_CONTROLS_JS +
                     "const current=model(), currentMode=mode();" : "") +
             "return JSON.stringify({answer,rendered,completePatch:complete,generating:stop" +
-            (observeQwen ? ",current,mode:currentMode,notice,limited:!!limit" : "") + "});})()";
+            (observeQwen ? ",current,mode:currentMode.label,mode_key:currentMode.key,notice,limited:!!limit" : "") + "});})()";
     }
 
     /**
