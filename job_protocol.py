@@ -7,6 +7,7 @@ chat destination, not the bot that created the issue.
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 
@@ -22,6 +23,26 @@ SECRET_MARKERS = ("ghp_", "github_pat_", "AIza", "sk-", "-----BEGIN")
 
 class ProtocolError(ValueError):
     """A generic job envelope is malformed or outside the allowed scope."""
+
+
+DEEPSEEK_LEGAL_BLOCK = "DeepSeek cannot receive legal content, including fictional legal matters."
+LEGAL_TERMS = re.compile(
+    r"\b(?:legal|illegal|laws?|case[\W_]*law|court(?:room|house|s)?|lawsuits?|litigat\w*|"
+    r"attorneys?|lawyers?|paralegals?|judges?|judicial|jurisprudence|statutes?|statutory|"
+    r"plaintiffs?|defendants?|prosecut\w*|subpoenas?|affidavits?|indictments?|"
+    r"legislation|ordinances?|jurisdiction|contracts?|torts?|arbitration|"
+    r"legaltech|legalese|civil[\W_]+rights|criminal[\W_]+charges|uclrcde|canlii|tribunals?|self[\W_]*represented)\b",
+    re.IGNORECASE,
+)
+
+
+def validate_provider_content(provider: str, *parts: str) -> None:
+    """Reject known legal content before routing. The phone reviews the full DeepSeek payload."""
+    if provider == "DeepSeek" and any(
+        LEGAL_TERMS.search(unicodedata.normalize("NFKC", part).replace("_", " "))
+        for part in parts
+    ):
+        raise ProtocolError(DEEPSEEK_LEGAL_BLOCK)
 
 
 def _validated_paths(value: str) -> list[str]:
@@ -115,6 +136,8 @@ def parse_generic_job(title: str, body: str) -> dict[str, Any]:
             if ready_value not in {"yes", "no"}:
                 raise ProtocolError("READY must be yes or no")
             ready = ready_value == "yes"
+
+    validate_provider_content(provider, title, prompt, target or "", *paths)
 
     return {
         "protocol": PROTOCOL,

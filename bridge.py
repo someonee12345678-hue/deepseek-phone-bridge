@@ -27,7 +27,9 @@ from job_protocol import (
     TEXT_TITLE_PREFIX as GENERIC_TEXT_TITLE_PREFIX,
     ProtocolError,
     SECRET_MARKERS,
+    DEEPSEEK_LEGAL_BLOCK,
     parse_generic_job,
+    validate_provider_content,
 )
 
 
@@ -45,6 +47,8 @@ MAX_FILES_BYTES = 48_000
 MAX_FILES = 32
 POLL_SECONDS_DEFAULT = 20
 POLL_BACKOFF_MAX_SECONDS = 300
+HANDOFF_INTERVAL_SECONDS = 60
+DEEPSEEK_RESUME_AT = 1797484380  # 16 Dec 2026, 21:13 Vancouver, later reading (UTC-8): 17 Dec 05:13 UTC
 # Heartbeat for the Folder Agent's red / amber / green bar (5 Dec 2026). Written into the shared
 # folder after every GitHub check. It is not a .txt file, so the app never takes it as a prompt.
 STATUS_FILE = "bridge-status.json"
@@ -822,7 +826,7 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
         try:
             generic_data = parse_generic_job(title, body)
         except ProtocolError as exc:
-            if generic_code:
+            if generic_code or str(exc) == DEEPSEEK_LEGAL_BLOCK:
                 report_code_state(repo, number, "invalid-job", f"Rejected job: {exc}")
             else:
                 print(f"Issue #{number}: rejected generic job: {exc}")
@@ -838,7 +842,17 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
     current = state["jobs"].get(key, {})
     if current.get("status") == "complete":
         return
+    provider = (generic_data["provider"] if generic_data is not None else
+                "Claude" if title.startswith(("[Claude]", "[Claude-Code]")) else
+                "Qwen" if title.startswith(("[Qwen]", "[Qwen-Code]")) else "DeepSeek")
+    try:
+        validate_provider_content(provider, title, body)
+    except ProtocolError as exc:
+        report_code_state(repo, number, "blocked-content", str(exc))
+        return
     input_name = make_input_name(number)
+    if provider == "DeepSeek" and time.time() < DEEPSEEK_RESUME_AT and not current.get("output"):
+        return
     route = {}
     if routed:
         try:
@@ -850,6 +864,9 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
                 target, paths, ready = code_headers(body)
             if target is None:
                 report_code_state(repo, number, "invalid-target", "No valid TARGET line")
+                return
+            if provider == "DeepSeek" and target in {f"{TARGET_OWNER}/Opencode-", f"{TARGET_OWNER}/uclrcde"}:
+                report_code_state(repo, number, "blocked-content", DEEPSEEK_LEGAL_BLOCK)
                 return
             if current.get("route"):
                 route = current["route"]
@@ -880,27 +897,35 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
         prompt = prompt.rstrip() + "\n\n" + EDIT_BLOCK_INSTRUCTIONS
         if current.get("reask_note"):
             prompt += "\n\n" + current["reask_note"]
-    provider = (generic_data["provider"] if generic_data is not None else
-                "Claude" if title.startswith(("[Claude]", "[Claude-Code]")) else
-                "Qwen" if title.startswith(("[Qwen]", "[Qwen-Code]")) else "DeepSeek")
+    try:
+        validate_provider_content(provider, prompt)
+    except ProtocolError as exc:
+        report_code_state(repo, number, "blocked-content", str(exc))
+        return
     prompt = f"PHONE-CHAT-PROVIDER: {provider}\n\n" + prompt
     expected = prompt.rstrip() + "\n"
     input_path = input_dir / input_name
     response_path = output_dir / output_name(input_name, expected)
-    if input_path.exists():
-        existing = input_path.read_text(encoding="utf-8", errors="replace")
-        if existing != expected:
-            ours = (current.get("input") == input_name and current.get("prompt_sha256")
-                    == hashlib.sha256(existing.rstrip("\n").encode("utf-8")).hexdigest())
-            if not ours:
-                print(f"Issue #{number}: local input name conflict; leaving it untouched.")
-                return
-            # Our own older request for this issue, written before the instructions changed
-            # (9 Dec 2026: diffs -> edit blocks). Replace it so the chatbot gets the new one.
+    existing = input_path.read_text(encoding="utf-8", errors="replace") if input_path.exists() else None
+    if existing is not None and existing != expected:
+        ours = (current.get("input") == input_name and current.get("prompt_sha256")
+                == hashlib.sha256(existing.rstrip("\n").encode("utf-8")).hexdigest())
+        if not ours:
+            print(f"Issue #{number}: local input name conflict; leaving it untouched.")
+            return
+    if existing != expected and response_path.is_file():
+        if existing is not None:
             input_path.unlink()
-    if input_path.exists():
-        pass
-    elif not (code_mode and response_path.is_file()):
+    elif existing != expected:
+        now = time.time()
+        if provider == "DeepSeek" and now < DEEPSEEK_RESUME_AT:
+            return
+        handoffs = state.setdefault("last_handoff_at", {})
+        if now < handoffs.get(provider, -HANDOFF_INTERVAL_SECONDS) + HANDOFF_INTERVAL_SECONDS:
+            return
+        # Persist the reservation before making the file visible to the phone.
+        handoffs[provider] = now
+        atomic_json(state_path, state)
         input_dir.mkdir(parents=True, exist_ok=True)
         fd, temp_name = tempfile.mkstemp(prefix=input_name + ".", dir=input_dir)
         try:

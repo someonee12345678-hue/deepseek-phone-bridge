@@ -137,8 +137,12 @@ public final class WatchService extends Service {
             String providers = MainActivity.activeProviders(state());
             String first = providers.split(",")[0];
             List<String> free = new ArrayList<>();
+            SharedPreferences prefs = state();
             for (String name : providers.split(",")) {
-                if (current == null || current.canAcceptJob(name)) free.add(name);
+                if (!prefs.getBoolean("site_paused_" + name, false)
+                        && ChatPolicy.waitMillis(name, prefs.getLong("last_send_" + name, 0),
+                                System.currentTimeMillis()) == 0
+                        && (current == null || current.canAcceptJob(name))) free.add(name);
             }
             scanner.execute(() -> {
                 Job candidate = null;
@@ -308,7 +312,8 @@ public final class WatchService extends Service {
         Set<String> completed = prefs.getStringSet("completed", java.util.Collections.emptySet());
         for (Document document : documents) {
             String lower = document.name.toLowerCase(Locale.ROOT);
-            if (!lower.endsWith(".txt") || lower.endsWith(".response.txt") || lower.startsWith(".")) continue;
+            if (!lower.endsWith(".txt") || lower.endsWith(".response.txt") || lower.startsWith(".")
+                    || lower.matches("gh-issue-[0-9]+_[a-f0-9]{8}\\.rejected[0-9]+\\.txt")) continue;
             String prompt = readText(document.uri);
             if (prompt.trim().isEmpty()) continue;
             String hash = sha256(document.name + "\n" + prompt);

@@ -102,5 +102,17 @@ class AppHealthLogicTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
 
+    def test_chat_policy_java_checks_pass(self):
+        src = HERE / "phone-agent"
+        with tempfile.TemporaryDirectory() as out:
+            subprocess.run(["javac", "-d", out,
+                            str(src / "app/src/main/java/local/deepseek/agent/ChatPolicy.java"),
+                            str(src / "test/local/deepseek/agent/ChatPolicyTest.java")],
+                           check=True, capture_output=True)
+            run = subprocess.run(["java", "-cp", out, "local.deepseek.agent.ChatPolicyTest"],
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
