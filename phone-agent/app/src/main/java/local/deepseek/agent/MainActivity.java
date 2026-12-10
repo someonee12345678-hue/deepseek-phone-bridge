@@ -446,6 +446,7 @@ public class MainActivity extends Activity {
         }
         applyViewMode();
         updateButtons();
+        for (String provider : PROVIDERS) publishPacing(provider);
         healthHandler.post(healthTick);
         for (ChatSlot slot : slots) slot.load();
         boolean restoring = resumeAfterPageLoad;
@@ -551,6 +552,7 @@ public class MainActivity extends Activity {
             "Allow automatic reopening",
             "Qwen model log",
             "Resume handoffs after a site warning",
+            "Chat pacing settings",
         };
         new AlertDialog.Builder(this)
             .setTitle("More")
@@ -568,6 +570,9 @@ public class MainActivity extends Activity {
                         .setMessage(getSharedPreferences(PREFS, MODE_PRIVATE).getString("qwen_events", "No Qwen events recorded."))
                         .setPositiveButton("OK", null).show();
                 else if (which == 9) resumeAfterSiteWarning();
+                else if (which == 10) new AlertDialog.Builder(this).setTitle("Chat pacing settings")
+                        .setItems(PROVIDERS, (d, index) -> editPacing(PROVIDERS[index]))
+                        .setNegativeButton("Cancel", null).show();
                 else startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                         Uri.parse("package:" + getPackageName())));
             })
@@ -688,6 +693,7 @@ public class MainActivity extends Activity {
             e.remove("output_tree");
         }
         e.apply();
+        for (String provider : PROVIDERS) publishPacing(provider);
         Toast.makeText(this, "Shared folder selected", Toast.LENGTH_SHORT).show();
     }
 
@@ -831,12 +837,10 @@ public class MainActivity extends Activity {
 
         /** One line for the top bar: what this chatbot is doing now. */
         String summary() {
-            if (sitePaused()) return "paused after a site warning";
+            if (sitePaused()) return "";
             if (reviewDialog != null) return "waiting for prompt review";
             if (PROVIDER_DEEPSEEK.equals(provider) && System.currentTimeMillis() < ChatPolicy.DEEPSEEK_RESUME_AT)
                 return "suspended until 16 Dec 2026, 21:13 Vancouver time";
-            long wait = pacingWait();
-            if (!busy && wait > 0) return "next handoff in " + ((wait + 999) / 1000) + " s";
             if (busy && active != null) return "working on " + active.name;
             if (web == null || !pageReady) return "page loading";
             return running ? "ready, waiting for a prompt" : "ready (watching paused)";
@@ -851,8 +855,13 @@ public class MainActivity extends Activity {
         }
 
         long pacingWait() {
-            return ChatPolicy.waitMillis(provider, preferences().getLong("last_send_" + provider, 0),
-                    System.currentTimeMillis());
+            long now = System.currentTimeMillis();
+            return pacingWindow(provider, pacingState(provider), now).nextAt - now;
+        }
+
+        void requeueForPacing() {
+            holdActive();
+            status(provider + " request queued for pacing.");
         }
 
         boolean canAccept() {
@@ -1104,7 +1113,7 @@ public class MainActivity extends Activity {
                 if (!reason.isEmpty() && (pick.isEmpty()
                         || qwenKey(pick).equals(prefs.getString("qwen_unavailable_pick", "")))
                         && System.currentTimeMillis() < prefs.getLong("qwen_limit_until", 0)) {
-                    pauseForSiteWarning(job);
+                    pauseForSiteWarning(job, reason);
                     return;
                 }
             }
@@ -1177,7 +1186,7 @@ public class MainActivity extends Activity {
         void submitJob(WatchService.Job job) {
             if (active != job || !busy || web == null) return;
             if (sitePaused() || pacingWait() > 0) {
-                holdForRetry(job, "The handoff is paused.");
+                requeueForPacing();
                 return;
             }
             String script = "(() => {" + ChatPolicy.WARNING_CHECK +
@@ -1203,6 +1212,10 @@ public class MainActivity extends Activity {
 
         void waitForSendButton(WatchService.Job job, long deadline) {
             if (active != job || !busy) return;
+            if (sitePaused() || pacingWait() > 0) {
+                requeueForPacing();
+                return;
+            }
             String script = "(() => {" + ChatPolicy.WARNING_CHECK +
                 COMPOSER_JS +
                 (PROVIDER_DEEPSEEK.equals(provider)
@@ -1225,23 +1238,45 @@ public class MainActivity extends Activity {
                 "if(send.disabled||send.getAttribute('aria-disabled')==='true') return 'SEND_DISABLED';" +
                 "const desc=(send.getAttribute('aria-label')||send.title||send.innerText||send.getAttribute('data-testid')||'button').replace(/\\s+/g,' ').trim().slice(0,40);" +
                 "send.focus();send.click();return 'CLICKED_SEND:'+desc;})()";
-            if (!preferences().edit()
-                    .putLong("last_send_" + provider, System.currentTimeMillis())
-                    .putString("state_" + job.hash, "send_attempted").commit()) {
+            long attemptedAt = System.currentTimeMillis();
+            JSONObject pacing = pacingState(provider);
+            org.json.JSONArray history = pacing.optJSONArray("sends");
+            while (history.length() > 0 && history.optDouble(0) <= attemptedAt / 1000.0 - 172800)
+                history.remove(0);
+            try {
+                history.put(attemptedAt / 1000.0);
+            } catch (org.json.JSONException e) {
+                throw new IllegalStateException(e);
+            }
+            if (!storePacing(provider, pacing).putString("state_" + job.hash, "send_attempted").commit()) {
                 stopJob(job, "Could not save handoff state.");
                 return;
             }
             sendAttempted = true;
             web.evaluateJavascript(script, value -> {
-                if (active != job || !busy) return;
+                if (active != job || !busy) {
+                    publishPacing(provider);
+                    return;
+                }
                 String result = parseString(value);
-                if (siteWarning(job, result)) return;
+                boolean noClick = "SEND_DISABLED".equals(result) || "NO_KNOWN_SEND".equals(result)
+                        || "NO_SEND_BUTTON".equals(result) || "NO_COMPOSER".equals(result);
+                if (noClick || result.startsWith("SITE_WARNING:") || "DRAFT_CHANGED".equals(result)) {
+                    // Read current state so a settings change during evaluation is preserved.
+                    JSONObject current = pacingState(provider);
+                    org.json.JSONArray sends = current.optJSONArray("sends");
+                    sends.remove(sends.length() - 1);
+                    if (!storePacing(provider, current).commit()) {
+                        if (!siteWarning(job, result)) stopJob(job, "Could not save handoff state.");
+                        return;
+                    }
+                    if (siteWarning(job, result)) return;
+                }
+                publishPacing(provider);
                 if (result.startsWith("CLICKED_SEND:")) {
-                    preferences().edit().putLong("last_send_" + provider, System.currentTimeMillis()).commit();
                     status("Checking that " + provider + " accepted the request…");
                     verifySubmission(job, System.currentTimeMillis() + SUBMIT_VERIFY_TIMEOUT_MS);
-                } else if ("SEND_DISABLED".equals(result) || "NO_KNOWN_SEND".equals(result)
-                        || "NO_SEND_BUTTON".equals(result) || "NO_COMPOSER".equals(result)) {
+                } else if (noClick) {
                     sendAttempted = false;
                     mark(job.hash, "processing");
                     if (System.currentTimeMillis() >= deadline) {
@@ -1310,7 +1345,7 @@ public class MainActivity extends Activity {
                     if (siteWarning(job, json)) return;
                     JSONObject state = new JSONObject(json);
                     if (observeQwen && state.optBoolean("limited")) {
-                        pauseForSiteWarning(job);
+                        pauseForSiteWarning(job, state.optString("notice"));
                         return;
                     }
                     if (observeQwen) {
@@ -1545,7 +1580,7 @@ public class MainActivity extends Activity {
                 JSONObject state = qwenState(value);
                 qwenPageState = state;
                 if (state.optBoolean("limited")) {
-                    pauseForSiteWarning(null);
+                    pauseForSiteWarning(null, state.optString("notice"));
                     return;
                 }
                 String seen = state.optString("current"), mode = state.optString("mode_key");
@@ -1797,7 +1832,7 @@ public class MainActivity extends Activity {
                     return;
                 }
                 if (state.optBoolean("limited")) {
-                    pauseForSiteWarning(job);
+                    pauseForSiteWarning(job, state.optString("notice"));
                     return;
                 }
                 String target = state.optString("target", "a Qwen4 model");
@@ -1811,7 +1846,7 @@ public class MainActivity extends Activity {
                 }
                 if (!state.optBoolean("ok") && !pinnedName.isEmpty()
                         && System.currentTimeMillis() < prefs.getLong("qwen_limit_until", 0)) {
-                    pauseForSiteWarning(job);
+                    pauseForSiteWarning(job, state.optString("notice", prefs.getString("qwen_unavailable_reason", "")));
                     return;
                 }
                 long surveyedAt = prefs.getLong("qwen_menu_surveyed_at", 0);
@@ -1935,7 +1970,7 @@ public class MainActivity extends Activity {
                                     .putString("qwen_unavailable_reason", result).apply();
                             qwenRestoring = false;
                             qwenRestoreResult(prefs, "model", target, result);
-                            if (reason.equals("has a usage limit notice")) pauseForSiteWarning(job);
+                            if (reason.equals("has a usage limit notice")) pauseForSiteWarning(job, reason);
                             else if (job != null) holdForRetry(job, result);
                             return;
                         }
@@ -2108,17 +2143,40 @@ public class MainActivity extends Activity {
 
         /** Hold a request that was not sent, and schedule its next automatic attempt. */
         boolean siteWarning(WatchService.Job job, String result) {
-            if (!"SITE_WARNING".equals(result)) return false;
-            pauseForSiteWarning(job);
+            if (!result.startsWith("SITE_WARNING:")) return false;
+            pauseForSiteWarning(job, result.substring("SITE_WARNING:".length()));
             return true;
         }
 
-        void pauseForSiteWarning(WatchService.Job job) {
-            SharedPreferences.Editor edit = preferences().edit().putBoolean("site_paused_" + provider, true);
+        void pauseForSiteWarning(WatchService.Job job, String warning) {
+            warning = warning.trim().replaceAll("\\s+", " ");
+            if (warning.isEmpty()) warning = "Site warning";
+            JSONObject state = pacingState(provider);
+            if (!sitePaused()) {
+                long now = System.currentTimeMillis();
+                org.json.JSONArray warnings = state.optJSONArray("warnings");
+                try {
+                    String today = ChatPolicy.day(now, ChatPolicy.ZONE).toString();
+                    JSONObject record = new JSONObject().put("date", today)
+                            .put("count", pacingWindow(provider, state, now).count).put("warning", warning);
+                    warnings.put(record);
+                    if (warnings.length() > 30) {
+                        // Preserve the learning inputs if today's warnings fill the history.
+                        JSONObject evicted = (JSONObject) warnings.remove(0);
+                        state.put("earlier_warning", new JSONObject().put("date", evicted.getString("date"))
+                                .put("count", evicted.getInt("count")));
+                    }
+                    state.put("paused", warning);
+                } catch (org.json.JSONException e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+            SharedPreferences.Editor edit = storePacing(provider, state).putBoolean("site_paused_" + provider, true);
             if (job != null) edit.putString("state_" + job.hash, "blocked");
             if (!edit.commit()) {
                 WatchService.recordStop(MainActivity.this, "Could not persist the site warning for " + provider);
             }
+            publishPacing(provider);
             String reason = provider + " showed a site warning. Handoffs paused. Check the site before resuming.";
             if (job == null) status(reason);
             else stopJob(job, reason);
@@ -2332,6 +2390,121 @@ public class MainActivity extends Activity {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("state_" + hash, state).apply();
     }
 
+    private JSONObject pacingState(String provider) {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        try {
+            String saved = prefs.getString("pacing_" + provider, null);
+            if (saved != null) return new JSONObject(saved);
+            org.json.JSONArray sends = new org.json.JSONArray();
+            long last = prefs.getLong("last_send_" + provider, 0);
+            if (last > 0) sends.put(last / 1000.0);
+            return new JSONObject().put("schema", 1).put("sends", sends)
+                    .put("warnings", new org.json.JSONArray())
+                    .put("paused", prefs.getBoolean("site_paused_" + provider, false) ? "Site warning" : "");
+        } catch (org.json.JSONException e) {
+            throw new IllegalStateException("Invalid pacing state", e);
+        }
+    }
+
+    private ChatPolicy.Window pacingWindow(String provider, JSONObject state, long now) {
+        List<Long> sends = new ArrayList<>();
+        org.json.JSONArray history = state.optJSONArray("sends");
+        for (int i = 0; i < history.length(); i++) sends.add(Math.round(history.optDouble(i) * 1000));
+        org.json.JSONArray warnings = state.optJSONArray("warnings");
+        JSONObject warning = state.optJSONObject("earlier_warning");
+        String today = ChatPolicy.day(now, ChatPolicy.ZONE).toString();
+        for (int i = warnings.length() - 1; i >= 0; i--) {
+            JSONObject record = warnings.optJSONObject(i);
+            if (record.optString("date").compareTo(today) < 0) {
+                warning = record;
+                break;
+            }
+        }
+        return ChatPolicy.window(provider, sends, pacingSetting(state, 0), pacingSetting(state, 1),
+                pacingSetting(state, 2), warning == null ? null : java.time.LocalDate.parse(warning.optString("date")),
+                warning == null ? 0 : warning.optInt("count"), now, ChatPolicy.ZONE);
+    }
+
+    private int pacingSetting(JSONObject state, int index) {
+        return ChatPolicy.setting(index, state.optString(ChatPolicy.SETTINGS[index]));
+    }
+
+    private SharedPreferences.Editor storePacing(String provider, JSONObject state) {
+        return getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("pacing_" + provider, state.toString());
+    }
+
+    private void publishPacing(String provider) {
+        Uri tree = inputTree;
+        if (tree == null || destroyed) return;
+        String snapshot = pacingState(provider).toString();
+        String name = "chat-pacing-" + provider.toLowerCase(java.util.Locale.ROOT) + ".json";
+        healthExecutor.execute(() -> {
+            try {
+                overwriteFile(tree, name, snapshot + "\n");
+            } catch (Exception e) {
+                healthHandler.post(() -> {
+                    if (destroyed || !tree.equals(inputTree)) return;
+                    showStatus("Could not share " + provider + " pacing settings and state.");
+                    healthHandler.postDelayed(() -> {
+                        if (tree.equals(inputTree) && snapshot.equals(pacingState(provider).toString()))
+                            publishPacing(provider);
+                    }, HEALTH_REFRESH_MS);
+                });
+            }
+        });
+    }
+
+    private void editPacing(String provider) {
+        JSONObject state = pacingState(provider);
+        LinearLayout fields = new LinearLayout(this);
+        fields.setOrientation(LinearLayout.VERTICAL);
+        fields.setPadding(32, 0, 32, 0);
+        String[] labels = {"Minimum gap in minutes", "Sends per hour", "Sends per day"};
+        android.widget.EditText[] inputs = new android.widget.EditText[labels.length];
+        for (int i = 0; i < labels.length; i++) {
+            TextView label = new TextView(this);
+            label.setText(labels[i]);
+            fields.addView(label);
+            inputs[i] = new android.widget.EditText(this);
+            inputs[i].setInputType(android.text.InputType.TYPE_CLASS_NUMBER
+                    | android.text.InputType.TYPE_NUMBER_FLAG_SIGNED);
+            inputs[i].setText(Integer.toString(pacingSetting(state, i)));
+            fields.addView(inputs[i]);
+        }
+        new AlertDialog.Builder(this).setTitle(provider + " pacing").setView(fields)
+                .setPositiveButton("Save", (d, w) -> savePacingSettings(provider, inputs))
+                .setNegativeButton("Cancel", null).show();
+    }
+
+    private void savePacingSettings(String provider, android.widget.EditText[] inputs) {
+        JSONObject state = pacingState(provider);
+        org.json.JSONArray changes = state.optJSONArray("changes");
+        if (changes == null) changes = new org.json.JSONArray();
+        List<String> log = new ArrayList<>();
+        try {
+            for (int i = 0; i < inputs.length; i++) {
+                int value = ChatPolicy.setting(i, inputs[i].getText().toString());
+                if (value == pacingSetting(state, i)) continue;
+                String name = ChatPolicy.SETTINGS[i];
+                state.put(name, value);
+                changes.put(new JSONObject().put("time", System.currentTimeMillis() / 1000.0)
+                        .put("setting", name).put("value", value));
+                log.add(provider + " pacing " + name + " set to " + value);
+            }
+            if (log.isEmpty()) return;
+            state.put("changes", changes);
+            if (!storePacing(provider, state).commit()) {
+                showStatus("Could not save " + provider + " pacing settings.");
+                return;
+            }
+            for (String event : log) WatchService.recordStop(this, event);
+            publishPacing(provider);
+            showStatus(String.join("\n", log));
+        } catch (org.json.JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     private void resumeAfterSiteWarning() {
         List<ChatSlot> paused = new ArrayList<>();
         for (ChatSlot slot : slots) if (slot.sitePaused()) paused.add(slot);
@@ -2344,9 +2517,13 @@ public class MainActivity extends Activity {
                 .setTitle("Select a provider whose site warning has cleared")
                 .setItems(names, (dialog, which) -> {
                     ChatSlot slot = paused.get(which);
-                    SharedPreferences.Editor edit = slot.preferences().edit().remove("site_paused_" + slot.provider);
+                    JSONObject pacing = pacingState(slot.provider);
+                    pacing.remove("paused");
+                    SharedPreferences.Editor edit = storePacing(slot.provider, pacing)
+                            .remove("site_paused_" + slot.provider);
                     if (PROVIDER_QWEN.equals(slot.provider)) edit.remove("qwen_limit_until");
                     if (edit.commit()) {
+                        publishPacing(slot.provider);
                         slot.status("Handoffs resumed for " + slot.provider + ". Requests stopped by a warning stay blocked.");
                         slot.handler.removeCallbacks(slot.qwenIdleTick);
                         if (PROVIDER_QWEN.equals(slot.provider))
@@ -2551,7 +2728,13 @@ public class MainActivity extends Activity {
             text = result.text();
             for (String line : pageLines) text = text + "\n" + line;
         }
-        for (ChatSlot slot : slots) text = text + "\n💬 " + slot.provider + ": " + slot.summary();
+        for (ChatSlot slot : slots) {
+            JSONObject pacing = pacingState(slot.provider);
+            text += "\n" + pacingWindow(slot.provider, pacing, now).text(
+                    slot.provider, now, ChatPolicy.ZONE, pacing.optString("paused"));
+            String summary = slot.summary();
+            if (!summary.isEmpty()) text += " · " + summary;
+        }
         health.setText(text);
         health.setBackgroundColor(level == BridgeHealth.RED ? 0xFFB71C1C
                 : level == BridgeHealth.AMBER ? 0xFFE65100 : 0xFF1B5E20);

@@ -138,7 +138,9 @@ class RoutingTests(unittest.TestCase):
                 issue = {"number": number, "title": f"[{provider}] Fixture",
                          "author": {"login": "owner"},
                          "body": f"{bridge.PROTOCOL}\nPROMPT:\nSummarize this poem."}
-                with patch.object(bridge.time, "time", return_value=timestamp):
+                with patch.object(bridge.time, "time", return_value=timestamp), \
+                     patch.object(bridge, "existing_result_marker", return_value=False), \
+                     patch.object(bridge, "run_gh"):
                     bridge.process_issue(issue, QUEUE, "owner", root, root, None,
                                          bridge.read_state(state_path), state_path)
                 return (root / bridge.make_input_name(number)).is_file()

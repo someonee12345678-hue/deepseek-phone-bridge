@@ -24,9 +24,9 @@ function result(...notices) {
     });
 }
 
-assert.equal(result(notice('Too many requests. Try again later.')), 'SITE_WARNING');
-assert.equal(result(notice('Your account has been suspended.')), 'SITE_WARNING');
-assert.equal(result(notice('Verify that you are human')), 'SITE_WARNING');
+assert.equal(result(notice('Too many requests. Try again later.')), 'SITE_WARNING:Too many requests. Try again later.');
+assert.equal(result(notice('Your account has been suspended.')), 'SITE_WARNING:Your account has been suspended.');
+assert.equal(result(notice('Verify that you are human')), 'SITE_WARNING:Verify that you are human');
 assert.equal(result(notice('Rate limit reached', false)), 'CLEAR');
 assert.equal(result(notice('A story about a suspended account', true, true)), 'CLEAR');
 assert.equal(result(notice('Copied to clipboard')), 'CLEAR');
