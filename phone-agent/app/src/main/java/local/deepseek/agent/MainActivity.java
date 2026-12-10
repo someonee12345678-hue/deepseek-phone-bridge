@@ -70,32 +70,6 @@ public class MainActivity extends Activity {
         "const pref=[...document.querySelectorAll('textarea.message-input-textarea')].filter(visible);" +
         "const els=pref.length?pref:[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(visible);" +
         "const e=els[els.length-1]; if(!e) return 'NO_COMPOSER';";
-    /** Shared helpers for the model-menu scripts: visible leaf elements by exact text, short labels, clicks. */
-    private static final String MENU_HELPERS_JS =
-        "const vis=e=>!!(e&&e.getClientRects().length);" +
-        "const norm=t=>(t||'').replace(/\\s+/g,' ').trim().toLowerCase();" +
-        "const leaf=w=>[...document.querySelectorAll('button,[role=button],[role=combobox],[role=option],[role=menuitem],[role=menuitemradio],li,span,div,p')]" +
-        ".filter(e=>vis(e)&&e.children.length<=3&&norm(e.innerText)===w);" +
-        "const desc=e=>(e.tagName||'').toLowerCase()+'.'+String(e.getAttribute('class')||'').trim().split(/\\s+/).slice(0,2).join('.')" +
-        "+(e.getAttribute('role')?'[role='+e.getAttribute('role')+']':'');" +
-        "const fire=(t,style)=>{if(style===1){t.click();return;}" +
-        "const r=t.getBoundingClientRect();const kind=style===2?'touch':'mouse';" +
-        "const o={bubbles:true,cancelable:true,composed:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2,view:window,button:0,isPrimary:true,pointerId:1,pointerType:kind};" +
-        "t.dispatchEvent(new PointerEvent('pointerdown',Object.assign({buttons:1},o)));t.dispatchEvent(new MouseEvent('mousedown',Object.assign({buttons:1},o)));" +
-        "t.dispatchEvent(new PointerEvent('pointerup',o));t.dispatchEvent(new MouseEvent('mouseup',o));t.dispatchEvent(new MouseEvent('click',o));};";
-    /** Every model name Qwen's open menu shows ("Qwen…" followed by a version number); opens "more models" once. */
-    private static final String MENU_SCAN_SCRIPT = "(() => {" + MENU_HELPERS_JS +
-        "const more=[...document.querySelectorAll('button,[role=button],[role=menuitem],li,span,div')]" +
-        ".filter(e=>vis(e)&&e.children.length<=3&&/^(more models|all models|show more|view more|\u66f4\u591a\u6a21\u578b)$/i.test(norm(e.innerText)));" +
-        "if(more.length&&!window.__pbMore){window.__pbMore=1;fire(more[0],1);}" +
-        "const names=[...new Set([...document.querySelectorAll('button,[role=option],[role=menuitem],[role=menuitemradio],li,span,div,p')]" +
-        ".filter(e=>vis(e)&&e.children.length<=3).map(e=>(e.innerText||'').replace(/\\s+/g,' ').trim())" +
-        ".filter(t=>/^qwen[\\s-]*\\d[\\w .-]*$/i.test(t)&&t.length<40))];" +
-        "return JSON.stringify(names);})()";
-    /** Close Qwen's model menu without picking anything. */
-    private static final String MENU_CLOSE_SCRIPT = "(() => {" +
-        "for(const t of [document.activeElement,document.body,document]){if(t)t.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',keyCode:27,bubbles:true}));}" +
-        "window.__pbMore=0;return 'closed';})()";
     private static final long QWEN_SURVEY_EVERY_MS = 6 * 60 * 60 * 1000L;
     /** "EMPTY" when no message of either side is on screen (a new chat), else "USED:<count>". */
     private static final String EMPTY_CHAT_SCRIPT = "(() => {const v=e=>!!(e&&e.getClientRects().length);" +
@@ -142,7 +116,7 @@ public class MainActivity extends Activity {
         "[data-message-author-role],[data-role=user],[data-role=assistant],[data-testid*=message],[class*=user-message],[class*=assistant-message]," +
         "[class*=message-content],[class*=chat-message],[class*=markdown],[class*=chat-history],.chat-user,.chat-assistant," +
         "[class*=account],[class*=profile],[class*=avatar],[class*=user-menu],[data-testid*=account],[data-testid*=profile]');" +
-        "const controls='button,[role=button],[role=combobox],select,[aria-haspopup]," +
+        "const controls='div.mms-trigger,button,[role=button],[role=combobox],select,[aria-haspopup]," +
         "[class*=model-select],[class*=mode-select],[class*=model-switch],[class*=model-name],[class*=model-label],[class*=model-picker],[class*=model-trigger]';" +
         "const modes='.mode-select-open,[class*=mode-select]';" +
         "const menuItems='[role=option],[role^=menuitem],[class*=mode-option],[class*=mode-item]';" +
@@ -150,7 +124,7 @@ public class MainActivity extends Activity {
         "const modelLabel=t=>/^qwen[ -]?\\d+(?:\\.\\d+)?(?:[ .-](?:max|plus|turbo|flash|lite|mini|coder|small|tiny|thinking|instruct|preview|a\\d+b|\\d+b))*$/i.test(t)&&t.length<=40;" +
         "const modeLabel=t=>/^(?:auto(?:matic)?|agent(?: mode)?|instant(?: reply)?|fast(?: response| reply)?|quick(?: response| reply)?|standard|normal|default|balanced|professional|pro|advanced|expert|basic|simple|creative|precise|efficient|low|medium|high|highest|lowest|thinking|(?:deep|extended|quick|fast|adaptive) thinking|no thinking|non-thinking|think|chat|search|deep research|web search)(?: mode)?$/i.test(t);" +
         "const lines=e=>(e.innerText||'').split('\\n').concat(e.getAttribute('aria-label')||'',e.title||'').map(t=>t.trim());" +
-        "const model=()=>shown(controls)" +
+        "const model=()=>shown('div.mms-trigger').map(e=>lines(e).find(modelLabel)).find(Boolean)||shown(controls)" +
         ".filter(e=>!e.closest(menuItems+', [role=listbox],[role=menu]'))" +
         ".map(e=>lines(e).find(modelLabel)).find(Boolean)||'';" +
         "const modeControl=()=>shown('.mode-select-open')[0]||shown(modes).find(e=>" +
@@ -180,6 +154,53 @@ public class MainActivity extends Activity {
         "||(window.__pbModeOptions||[]).find(o=>o.key===raw);" +
         "return {key:cached?.key||raw,label:modeName(e)||cached?.label||''};};";
 
+    private static final String QWEN_MODEL_MENU_JS =
+        "const vis=e=>!!(e&&e.getClientRects().length);" +
+        QWEN_CONTROLS_JS +
+        "const key=t=>t.toLowerCase().replace(/[^a-z0-9.]/g,'');" +
+        "const clean=t=>(t||'').replace(/\\s+/g,' ').trim();" +
+        "const candidates='button,a,option,[role=button],[role=option],[role^=menuitem],li,span,div,p';" +
+        "const semanticRow='button,a,option,[role=button],[role=option],[role^=menuitem],li';" +
+        "const isRow=e=>e.matches(semanticRow)||[...e.classList].some(c=>/(^|[-_])(item|option|row)$/i.test(c));" +
+        "const surfaces='[role=menu],[role=listbox],[class*=mms-menu],[class*=mms-dropdown]," +
+        "[class*=mms-popup],[class*=model-menu],[class*=model-dropdown],[class*=popover],[class*=popup]';" +
+        "const session=window.__pbModelMenu;" +
+        "const fresh=e=>session&&!session.before.has(e)&&!e.contains(session.control)&&!session.control.contains(e);" +
+        "const row=e=>{const r=e.closest(semanticRow);if(r&&fresh(r)&&outside(r))return r;" +
+        "for(let n=e;n&&fresh(n)&&!n.matches(surfaces);n=n.parentElement){" +
+        "if(isRow(n))return n;" +
+        "if(n!==e&&clean(n.innerText)!==clean(e.innerText))break;" +
+        "if(has(n,disabled)||isLocked(n))return n;}return e;};" +
+        "const menuModel=t=>/^qwen[ -]*\\d[\\w .-]*$/i.test(t)&&t.length<=40;" +
+        "const moreLabel=t=>/^(more models|all models|show more|view more|\u66f4\u591a\u6a21\u578b)$/i.test(t);" +
+        "const menuNodes=()=>shown(candidates).filter(fresh);" +
+        "const modelRows=nodes=>{const rows=new Map();for(const e of nodes){" +
+        "const label=clean(e.innerText);if(!menuModel(label)&&!moreLabel(label))continue;" +
+        "if([...e.children].some(c=>vis(c)&&key(clean(c.innerText))===key(label)))continue;" +
+        "const r=row(e);if(!rows.has(r))rows.set(r,label);}return rows;};" +
+        "const disabled=':disabled,[disabled],[aria-disabled=true],[data-disabled=true],[class*=disabled i]';" +
+        "const locked='[data-locked=true],[class*=lock i],[class*=limit i],[class*=pro i]," +
+        "[aria-label*=lock i],[data-icon*=lock i],use[href*=lock i]';" +
+        "const inView=e=>{const r=e.getBoundingClientRect();if(r.bottom<=0||r.right<=0||r.top>=innerHeight||r.left>=innerWidth)return false;" +
+        "for(let n=e.parentElement;n&&fresh(n);n=n.parentElement){" +
+        "const c=getComputedStyle(n),b=n.getBoundingClientRect();" +
+        "if(c.overflowY!=='visible'&&(r.top>=b.bottom||r.bottom<=b.top))return false;" +
+        "if(c.overflowX!=='visible'&&(r.left>=b.right||r.right<=b.left))return false;}return true;};" +
+        "const has=(e,sel)=>e.matches(sel)||!!e.querySelector(sel);" +
+        "const isLocked=e=>has(e,locked)||[...e.querySelectorAll('svg title')].some(t=>/lock/i.test(t.textContent));" +
+        "const aria=(e,a)=>{const v=e.getAttribute(a)??e.querySelector('['+a+']')?.getAttribute(a);" +
+        "return v==='true'||v==='false'?v:null;};" +
+        "const fire=(t,style)=>{if(style===1){t.click();return;}" +
+        "const r=t.getBoundingClientRect();const kind=style===2?'touch':'mouse';" +
+        "const o={bubbles:true,cancelable:true,composed:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2,view:window,button:0,isPrimary:true,pointerId:1,pointerType:kind};" +
+        "t.dispatchEvent(new PointerEvent('pointerdown',Object.assign({buttons:1},o)));t.dispatchEvent(new MouseEvent('mousedown',Object.assign({buttons:1},o)));" +
+        "t.dispatchEvent(new PointerEvent('pointerup',o));t.dispatchEvent(new MouseEvent('mouseup',o));t.dispatchEvent(new MouseEvent('click',o));};";
+
+    private static final String MENU_CLOSE_SCRIPT = "(() => {" + QWEN_MODEL_MENU_JS +
+        "delete window.__pbModelMenu;if(!session)return;" +
+        "if(modelRows(menuNodes()).size&&vis(session.control))session.control.click();" +
+        "else document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',code:'Escape',keyCode:27,bubbles:true}));})()";
+
     private static final String QWEN_CURRENT_SCRIPT = "(() => {const vis=e=>!!(e&&e.getClientRects().length);" +
         QWEN_CONTROLS_JS + "return model();})()";
 
@@ -192,7 +213,7 @@ public class MainActivity extends Activity {
 
     private static final String QWEN_IDLE_SKIP_JS =
         "const menu=[...document.querySelectorAll('[role=menu],[role=listbox],[role=option],[role=menuitem]," +
-        "[aria-expanded=true],[class*=dropdown],[class*=popover],[class*=popup],[class*=model-menu]')]" +
+        "[aria-expanded=true],[class*=dropdown],[class*=popover],[class*=popup],[class*=model-menu],[class*=mms-menu],[class*=mms-dropdown]')]" +
         ".some(e=>vis(e)&&((e.innerText||'').split('\\n').some(t=>/^qwen[ -]*\\d/i.test(t.trim()))" +
         "||/more models/i.test(e.innerText||'')));" +
         "const draft=[...document.querySelectorAll('textarea,[contenteditable=true]')]" +
@@ -762,6 +783,7 @@ public class MainActivity extends Activity {
         String qwenObserved = "";
         String qwenModeObserved = "";
         JSONObject qwenPageState = new JSONObject();
+        JSONObject qwenModelMenu = new JSONObject();
         JSONArray qwenModeOptions = new JSONArray();
         String qwenSkip = "";
         String qwenRestoreKind = "";
@@ -1018,6 +1040,17 @@ public class MainActivity extends Activity {
                 return;
             }
             handler.removeCallbacks(replyTick);
+            if (PROVIDER_QWEN.equals(provider)) {
+                SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+                String reason = prefs.getString("qwen_unavailable_reason", "");
+                String pick = qwenModelPick(prefs);
+                if (!reason.isEmpty() && (pick.isEmpty()
+                        || qwenKey(pick).equals(prefs.getString("qwen_unavailable_pick", "")))
+                        && System.currentTimeMillis() < prefs.getLong("qwen_limit_until", 0)) {
+                    holdForRetry(job, reason);
+                    return;
+                }
+            }
             status("Opening a new " + provider + " chat for " + job.name + "…");
             if (PROVIDER_QWEN.equals(provider) && pageReady) {
                 // Keep the page, and with it the model picked in it: a page load puts Qwen back on its
@@ -1312,6 +1345,10 @@ public class MainActivity extends Activity {
         }
 
         String qwenLimitStatus(SharedPreferences prefs) {
+            String reason = prefs.getString("qwen_unavailable_reason", "");
+            if (!reason.isEmpty() && qwenKey(qwenModelPick(prefs)).equals(prefs.getString("qwen_unavailable_pick", ""))) {
+                return reason + "; trying again at " + qwenTime(prefs.getLong("qwen_limit_until", 0));
+            }
             return "Qwen moved to " + prefs.getString("qwen_limit_to", "") +
                     " (Qwen says its limit for " + prefs.getString("qwen_limit_from", "") +
                     " is reached); trying " + prefs.getString("qwen_limit_from", "") +
@@ -1355,6 +1392,7 @@ public class MainActivity extends Activity {
                 data.put("mode_label", qwenPageState.optString("mode"));
                 data.put("mode_key", qwenPageState.optString("mode_key"));
                 data.put("mode_options", qwenModeOptions);
+                data.put("model_menu", qwenModelMenu);
                 data.put("model_readable", !qwenPageState.optString("current").isEmpty());
                 data.put("mode_readable", !qwenPageState.optString("mode_key").isEmpty());
                 data.put("last_idle_skip", qwenSkip);
@@ -1432,7 +1470,7 @@ public class MainActivity extends Activity {
             if (model && !qwenReopenTarget.isEmpty()) {
                 String target = qwenReopenTarget;
                 qwenReopenTarget = "";
-                qwenRestoreResult(prefs, "model", target, current.equalsIgnoreCase(target)
+                qwenRestoreResult(prefs, "model", target, sameQwenChoice("model", current, target)
                         ? "restored after reopening" : "still different after reopening");
                 return;
             }
@@ -1444,7 +1482,7 @@ public class MainActivity extends Activity {
             } else {
                 if (state.optBoolean("limited") && now >= prefs.getLong("qwen_limit_until", 0)) {
                     prefs.edit().putLong("qwen_limit_until", now + QWEN_LIMIT_COOLDOWN_MS)
-                            .putString("qwen_limit_from", previous).putString("qwen_limit_to", current).apply();
+                            .remove("qwen_unavailable_reason").putString("qwen_limit_from", previous).putString("qwen_limit_to", current).apply();
                 }
                 qwenEvent(prefs, "Qwen changed " + kind + " from " + previous + " to " + current
                         + " (notice: " + state.optString("notice", "none") + ")");
@@ -1520,8 +1558,7 @@ public class MainActivity extends Activity {
             int style = beginQwenRestore(prefs, "model", seen, pick);
             if (style < 0) return;
             switchModelOnce(null, seen, pick, style, allowed, () ->
-                web.evaluateJavascript(MENU_CLOSE_SCRIPT, closed ->
-                    finishIdleQwenRestore(prefs, pick, allowed, System.currentTimeMillis() + QWEN_MODEL_LIST_TIMEOUT_MS)));
+                finishIdleQwenRestore(prefs, pick, style, allowed, System.currentTimeMillis() + QWEN_MODEL_LIST_TIMEOUT_MS));
         }
 
         int beginQwenRestore(SharedPreferences prefs, String kind, String seen, String pick) {
@@ -1578,13 +1615,13 @@ public class MainActivity extends Activity {
             });
         }
 
-        void finishIdleQwenRestore(SharedPreferences prefs, String pick, BooleanSupplier allowed, long deadline) {
+        void finishIdleQwenRestore(SharedPreferences prefs, String pick, int style, BooleanSupplier allowed, long deadline) {
             if (!allowed.getAsBoolean()) return;
             web.evaluateJavascript(qwenModelScript(prefs, pick, true), value -> {
                 if (!allowed.getAsBoolean()) return;
                 JSONObject state = qwenState(value);
                 if (state.optBoolean("wait") && System.currentTimeMillis() < deadline) {
-                    handler.postDelayed(() -> finishIdleQwenRestore(prefs, pick, allowed, deadline), 500);
+                    handler.postDelayed(() -> finishIdleQwenRestore(prefs, pick, style, allowed, deadline), 500);
                     return;
                 }
                 String current = state.optString("current");
@@ -1597,7 +1634,7 @@ public class MainActivity extends Activity {
                     String targetId = state.optString("targetId");
                     if (!current.isEmpty() && !targetId.isEmpty()
                             && System.currentTimeMillis() >= prefs.getLong("qwen_limit_until", 0)
-                            && reserveQwenRestore(prefs, "model") >= 0) {
+                            && style == 2) {
                         qwenRestoreResult(prefs, "model", pick, "reopening with saved model");
                         reopenWithModel(null, state.optString("currentId"), targetId, pick, allowed);
                         return;
@@ -1719,23 +1756,25 @@ public class MainActivity extends Activity {
                 String target = state.optString("target", "a Qwen4 model");
                 String current = state.optString("current", "");
                 String toast = state.optString("toast", "");
+                boolean inspectLimit = !state.optBoolean("ok") && !pinnedName.isEmpty()
+                        && state.optBoolean("checkable") && state.optBoolean("limited") && modelTries == 0;
                 if (state.optBoolean("ok") && (modelTries > 0 || modelReloaded)) {
                     qwenObserved = state.optString("observed");
                     if (!pinnedName.isEmpty()) qwenRestoreResult(prefs, "model", pinnedName, "restored before sending");
                 } else {
                     observeQwenModel(prefs, state.optString("observed"), state);
                 }
-                if (!state.optBoolean("ok") && !pinnedName.isEmpty()
+                if (!inspectLimit && !state.optBoolean("ok") && !pinnedName.isEmpty()
                         && System.currentTimeMillis() < prefs.getLong("qwen_limit_until", 0)) {
                     holdForRetry(job, qwenLimitStatus(prefs));
                     return;
                 }
                 long surveyedAt = prefs.getLong("qwen_menu_surveyed_at", 0);
-                if (!surveyed && !current.isEmpty()
+                if (!inspectLimit && !surveyed && !current.isEmpty()
                         && System.currentTimeMillis() - surveyedAt > QWEN_SURVEY_EVERY_MS) {
                     // Look at what Qwen's own menu offers (every 6 hours), then check again.
                     surveyed = true;
-                    surveyQwenMenu(job, current, 0, deadline);
+                    surveyQwenMenu(job, current, 0);
                     return;
                 }
                 if (state.optBoolean("ok", false)) {
@@ -1773,7 +1812,7 @@ public class MainActivity extends Activity {
                 }
                 String targetId = state.optString("targetId", "");
                 if (!modelReloaded && !targetId.isEmpty()
-                        && (pinnedName.isEmpty() || reserveQwenRestore(prefs, "model") >= 0)) {
+                        && (pinnedName.isEmpty() || modelTries == 3)) {
                     modelReloaded = true;
                     if (!pinnedName.isEmpty()) qwenRestoreResult(prefs, "model", pinnedName, "reopening before sending");
                     reopenWithModel(job, state.optString("currentId", ""), targetId, target);
@@ -1798,42 +1837,28 @@ public class MainActivity extends Activity {
          * Open Qwen's model menu, write down every model name it shows, close it. Tries the three click
          * styles until the menu shows more than the selector's own name. The names are kept for 6 hours.
          */
-        void surveyQwenMenu(WatchService.Job job, String current, int style, long deadline) {
+        void surveyQwenMenu(WatchService.Job job, String current, int style) {
             if (active != job || !busy || web == null) return;
             status("Looking at the models in Qwen's menu…");
-            web.evaluateJavascript(menuOpenScript(current, "(no model)", style), opened ->
+            BooleanSupplier allowed = () -> active == job && busy && web != null;
+            web.evaluateJavascript(menuOpenScript(current, style), opened ->
                 handler.postDelayed(() -> {
-                    if (active != job || !busy || web == null) return;
-                    web.evaluateJavascript(MENU_SCAN_SCRIPT, first -> handler.postDelayed(() -> {
-                        if (active != job || !busy || web == null) return;
-                        web.evaluateJavascript(MENU_SCAN_SCRIPT, second -> {
-                            if (active != job || !busy || web == null) return;
-                            JSONArray seen = new JSONArray();
-                            java.util.LinkedHashSet<String> union = new java.util.LinkedHashSet<>();
-                            for (String raw : new String[] {parseString(first), parseString(second)}) {
-                                try {
-                                    JSONArray part = new JSONArray(raw);
-                                    for (int i = 0; i < part.length(); i++) union.add(part.optString(i));
-                                } catch (Exception ignored) {}
-                            }
-                            for (String name : union) seen.put(name);
-                            boolean menuOpened = union.size() > 1;
-                            if (!menuOpened && style < 2) {
-                                surveyQwenMenu(job, current, style + 1, deadline);
-                                return;
-                            }
-                            SharedPreferences.Editor edit = getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                                    .putLong("qwen_menu_surveyed_at", System.currentTimeMillis());
-                            if (menuOpened) edit.putString("qwen_menu_names", seen.toString());
-                            edit.apply();
-                            noteModel(menuOpened ? "menu lists " + android.text.TextUtils.join(", ", union)
-                                    : "menu didn't open to look");
-                            web.evaluateJavascript(MENU_CLOSE_SCRIPT, closed ->
-                                handler.postDelayed(() -> ensureQwenModel(job,
-                                        System.currentTimeMillis() + QWEN_MODEL_LIST_TIMEOUT_MS), 700));
-                        });
-                    }, 700));
-                }, 900));
+                    if (!allowed.getAsBoolean()) return;
+                    inspectModelMenu("", style, allowed, new JSONObject(), 0, menu -> {
+                        JSONArray seen = menu.optJSONArray("names");
+                        boolean menuOpened = seen != null && seen.length() > 0;
+                        if (!menuOpened && style < 2) {
+                            surveyQwenMenu(job, current, style + 1);
+                            return;
+                        }
+                        SharedPreferences.Editor edit = getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                                .putLong("qwen_menu_surveyed_at", System.currentTimeMillis());
+                        if (menuOpened) edit.putString("qwen_menu_names", seen.toString());
+                        edit.apply();
+                        noteModel(menuOpened ? "menu lists " + seen : "menu didn't open to look");
+                        ensureQwenModel(job, System.currentTimeMillis() + QWEN_MODEL_LIST_TIMEOUT_MS);
+                    });
+                }, 500));
         }
 
         /** One menu try: open Qwen's model menu with click style {@code style}, see what it shows, pick. */
@@ -1846,25 +1871,80 @@ public class MainActivity extends Activity {
 
         void switchModelOnce(WatchService.Job job, String current, String target, int style,
                              BooleanSupplier allowed, Runnable afterPick) {
-            web.evaluateJavascript(menuOpenScript(current, target, style), opened ->
+            SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+            web.evaluateJavascript(menuOpenScript(current, style), opened ->
                 handler.postDelayed(() -> {
                     if (!allowed.getAsBoolean()) return;
-                    web.evaluateJavascript(MENU_SCAN_SCRIPT, scanned -> handler.postDelayed(() -> {
-                        if (!allowed.getAsBoolean()) return;
-                        web.evaluateJavascript(menuStateScript(), menu -> {
-                            if (!allowed.getAsBoolean()) return;
-                            if (job != null) noteModel("try" + (style + 1) + " open "
-                                    + parseString(opened) + ", menu " + parseString(menu));
-                            web.evaluateJavascript(menuPickScript(target, style), picked -> {
-                                if (!allowed.getAsBoolean()) return;
-                                if (job != null) noteModel("pick " + parseString(picked));
-                                handler.postDelayed(() -> {
-                                    if (allowed.getAsBoolean()) afterPick.run();
-                                }, job == null ? 1500 : 0);
-                            });
-                        });
-                    }, 700));
-                }, 900));
+                    inspectModelMenu(target, style, allowed, new JSONObject(), 0, menu -> {
+                        JSONObject snapshot = menu.optJSONObject("snapshot");
+                        if (snapshot != null) {
+                            qwenModelMenu = snapshot;
+                            writeQwenDiagnostics(prefs);
+                        }
+                        String reason = menu.optString("unavailable");
+                        if (!reason.isEmpty()) {
+                            String result = "pick unavailable: " + target + " " + reason;
+                            prefs.edit().putLong("qwen_limit_until", System.currentTimeMillis() + QWEN_LIMIT_COOLDOWN_MS)
+                                    .putString("qwen_limit_from", target).putString("qwen_limit_to", current)
+                                    .putString("qwen_unavailable_pick", qwenKey(target))
+                                    .putString("qwen_unavailable_reason", result).apply();
+                            qwenRestoring = false;
+                            qwenRestoreResult(prefs, "model", target, result);
+                            if (job != null) holdForRetry(job, result);
+                            return;
+                        }
+                        if (job != null) noteModel("try" + (style + 1) + ": " + menu.optString("result", "menu unreadable"));
+                        afterPick.run();
+                    });
+                }, 500));
+        }
+
+        void inspectModelMenu(String target, int style, BooleanSupplier allowed, JSONObject previous,
+                              int polls, java.util.function.Consumer<JSONObject> done) {
+            web.evaluateJavascript(menuInspectScript(target, style, polls < 20), value -> {
+                if (!allowed.getAsBoolean()) return;
+                JSONObject result = qwenState(value);
+                if (result.has("snapshot") || result.has("names")) mergeModelMenu(previous, result);
+                if (result.optBoolean("wait")) {
+                    handler.postDelayed(() -> {
+                        if (allowed.getAsBoolean()) inspectModelMenu(target, style, allowed, previous, polls + 1, done);
+                    }, 400);
+                    return;
+                }
+                try {
+                    if (result.has("result")) previous.put("result", result.optString("result"));
+                    if (result.has("unavailable")) previous.put("unavailable", result.optString("unavailable"));
+                } catch (org.json.JSONException e) { throw new IllegalStateException(e); }
+                handler.postDelayed(() -> {
+                    if (!allowed.getAsBoolean()) return;
+                    web.evaluateJavascript(MENU_CLOSE_SCRIPT, closed -> {
+                        if (allowed.getAsBoolean()) done.accept(previous);
+                    });
+                }, 500);
+            });
+        }
+
+        void mergeModelMenu(JSONObject previous, JSONObject result) {
+            try {
+                JSONArray names = result.optJSONArray("names");
+                if (names != null) {
+                    java.util.LinkedHashSet<String> union = new java.util.LinkedHashSet<>();
+                    JSONArray saved = previous.optJSONArray("names");
+                    for (JSONArray list : new JSONArray[] {saved, names}) {
+                        if (list == null) continue;
+                        for (int i = 0; i < list.length(); i++) union.add(list.optString(i));
+                    }
+                    previous.put("names", new JSONArray(union));
+                }
+                JSONObject snapshot = result.optJSONObject("snapshot");
+                if (snapshot != null) {
+                    JSONObject saved = previous.optJSONObject("snapshot");
+                    if (saved != null && snapshot.optJSONArray("items").length() == 0) {
+                        snapshot.put("items", saved.optJSONArray("items"));
+                    }
+                    previous.put("snapshot", snapshot);
+                }
+            } catch (org.json.JSONException e) { throw new IllegalStateException(e); }
         }
 
         /** Last try: rewrite Qwen's saved model choice, reopen with ?models=, and check again. */
@@ -1903,31 +1983,71 @@ public class MainActivity extends Activity {
             });
         }
 
-        String menuOpenScript(String current, String target, int style) {
-            return "(() => {" + MENU_HELPERS_JS +
-                "if(leaf(norm(" + JSONObject.quote(target) + ")).length) return 'already open';" +
-                "const hits=leaf(norm(" + JSONObject.quote(current) + "));if(!hits.length) return 'selector not found';" +
-                "const h=hits[0];const t=h.closest('button,[role=button],[role=combobox],[aria-haspopup],[class*=select],[class*=model],[class*=dropdown]')||h;" +
-                "window.__pbMore=0;fire(t," + style + ");" +
-                (style == 2 ? "if(t.focus)t.focus();t.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',bubbles:true}));" : "") +
-                "return desc(t);})()";
+        String menuOpenScript(String current, int style) {
+            return "(() => {" + QWEN_MODEL_MENU_JS +
+                "const label=" + JSONObject.quote(qwenKey(current)) + ";" +
+                "const fallback=()=>shown(controls).find(e=>!e.closest(surfaces)&&lines(e).some(t=>key(t)===label));" +
+                "const text=()=>shown(candidates).find(e=>!e.closest(surfaces)&&key(clean(e.innerText))===label);" +
+                "const control=shown('div.mms-trigger')[0]||fallback()||text()?.closest(controls)||text();" +
+                "if(!control)return false;" +
+                "window.__pbModelMenu={control,before:new Set(shown(candidates+','+surfaces)),scrolls:new Set(),more:new Set(),settling:0};" +
+                "if(control.matches('div.mms-trigger')&&" + style + "===0)control.click();" +
+                "else fire(control," + style + ");return true;})()";
         }
 
-        String menuStateScript() {
-            return "(() => {" + MENU_HELPERS_JS +
-                "const names=[...new Set((Array.isArray(window.__pbModels)?window.__pbModels:[]).map(m=>m.name).concat([...document.querySelectorAll('li,span,div,p,[role=option],[role=menuitem]')]" +
-                ".filter(e=>vis(e)&&e.children.length<=3).map(e=>(e.innerText||'').replace(/\\s+/g,' ').trim()).filter(t=>/^qwen[\\s-]*\\d[\\w .-]*$/i.test(t)&&t.length<40)))];" +
-                "const seen=names.map(n=>n+' x'+leaf(norm(n)).length).join(', ');" +
-                "const pops=[...document.querySelectorAll('[role=menu],[role=listbox],[role=dialog],[class*=dropdown],[class*=popover],[class*=drawer],[class*=popup]')].filter(vis).length;" +
-                "return seen+', '+pops+' popup(s)';})()";
-        }
-
-        String menuPickScript(String target, int style) {
-            return "(() => {" + MENU_HELPERS_JS +
-                "const hits=leaf(norm(" + JSONObject.quote(target) + "));if(!hits.length) return 'not shown';" +
-                "const h=hits[hits.length-1];" +
-                "const t=h.closest('[role=option],[role=menuitem],[role=menuitemradio],li,button,[class*=item],[class*=option]')||h;" +
-                "fire(t," + style + ");return desc(t);})()";
+        String menuInspectScript(String target, int style, boolean keepLooking) {
+            return "(() => {" + QWEN_MODEL_MENU_JS +
+                "if(!session)return JSON.stringify({result:'selector unavailable'});" +
+                "const target=" + JSONObject.quote(qwenKey(target)) + ",search=" + keepLooking + ";" +
+                "const nodes=menuNodes(),rows=modelRows(nodes);" +
+                "const roots=[...new Set([...rows.keys()].map(e=>e.closest(surfaces)).filter(e=>e&&fresh(e)))];" +
+                "const inside=e=>roots.some(r=>r.contains(e));" +
+                "const pick=[...rows].find(([e,label])=>target&&key(label)===target)?.[0];" +
+                "const notices='[role=alert],[role=tooltip],[class*=notice],[class*=tooltip],[class*=quota],[class*=limit]';" +
+                "const limit=t=>/\\b(quota|rate limit|usage limit|daily limit|limit reached|limit exceeded|limit (?:has been|was) reached|reached (?:your|the) limit|try again later|out of (?:credits|requests))\\b/i.test(t);" +
+                "const near=e=>{if(!pick)return false;const a=pick.getBoundingClientRect(),b=e.getBoundingClientRect();" +
+                "return b.left<a.right+80&&b.right>a.left-80&&b.top<a.bottom+80&&b.bottom>a.top-80;};" +
+                "const copy=e=>[...e.querySelectorAll('*')].every(outside)?clean(e.innerText):'';" +
+                "const linked=pick?[pick,...pick.querySelectorAll('[aria-describedby]')].flatMap(e=>(e.getAttribute('aria-describedby')||'').split(/\\s+/))" +
+                ".filter(Boolean).map(id=>document.getElementById(id)).filter(e=>vis(e)&&outside(e)):[];" +
+                "const local=[...new Set([...shown(notices).filter(e=>fresh(e)&&(inside(e)||pick?.contains(e)" +
+                "||(e.matches('[role=tooltip],[class*=tooltip]')&&near(e)))),...linked])];" +
+                "const attributes=pick?[pick,...pick.querySelectorAll('[title],[data-tooltip]')]" +
+                ".flatMap(e=>[e.title,e.getAttribute('data-tooltip')]):[];" +
+                "const inline=pick?copy(pick):'';" +
+                "const noticeText=[...new Set([...local.map(copy),...attributes,limit(inline)?inline:''].map(clean).filter(Boolean))];" +
+                "const banner=shown('[role=alert],[class*=toast],[class*=notification],[class*=notice]')" +
+                ".some(e=>limit(copy(e)));" +
+                "const items=[],seen=new Set();" +
+                "for(const [e,label] of [...(pick?[[pick,rows.get(pick)]]:[]),...rows," +
+                "...nodes.filter(e=>inside(e)&&isRow(e)&&![...rows.keys()].some(r=>r.contains(e)||e.contains(r)))" +
+                ".map(e=>[e,copy(e)])]){if(seen.has(e)||!label||!inView(e))continue;seen.add(e);" +
+                "items.push({label:label.slice(0,40),tag:e.tagName.toLowerCase(),class:(e.getAttribute('class')||'').slice(0,80)," +
+                "'aria-disabled':aria(e,'aria-disabled'),'aria-selected':aria(e,'aria-selected')," +
+                "disabled:has(e,disabled),locked:isLocked(e)});if(items.length===30)break;}" +
+                "const state={names:[...new Set([...rows.values()].filter(menuModel))]};" +
+                "if(items.length||noticeText.length||banner)state.snapshot={pick:" + JSONObject.quote(target) + ",items,notices:noticeText.slice(0,4).map(t=>t.slice(0,160))};" +
+                "const finish=extra=>JSON.stringify(Object.assign(state,extra));" +
+                "if(target&&(banner||noticeText.some(limit))){" +
+                "if(banner&&!state.snapshot.notices.some(limit))state.snapshot.notices.push('Qwen displayed a usage limit notice');" +
+                "return finish({unavailable:'has a usage limit notice'});}" +
+                "if(session.clicked)return finish({result:'clicked model item'});" +
+                "if(pick){" +
+                "if(session.hovered!==pick&&search){session.hovered=pick;pick.scrollIntoView({block:'nearest'});" +
+                "for(const type of ['pointerover','pointerenter','mouseover','mouseenter'])" +
+                "pick.dispatchEvent(type.startsWith('pointer')?new PointerEvent(type,{pointerType:'mouse',bubbles:type.endsWith('over')})" +
+                ":new MouseEvent(type,{bubbles:type.endsWith('over')}));return finish({wait:true});}" +
+                "if(has(pick,disabled)||isLocked(pick))return finish({unavailable:has(pick,disabled)?'is disabled':'is locked'});" +
+                "session.clicked=true;fire(pick," + style + ");return finish({wait:true});}" +
+                "const more=[...rows].find(([e,label])=>moreLabel(label)&&!session.more.has(e))?.[0];" +
+                "if(search&&more){session.more.add(more);more.scrollIntoView({block:'nearest'});more.click();return finish({wait:true});}" +
+                "const scrolls=new Set();for(const e of [...rows.keys(),...roots])" +
+                "for(let n=e;n&&fresh(n);n=n.parentElement)" +
+                "if(n.clientHeight&&n.scrollHeight>n.clientHeight&&/auto|scroll/.test(getComputedStyle(n).overflowY))scrolls.add(n);" +
+                "if(search)for(const n of scrolls){if(!session.scrolls.has(n)){session.scrolls.add(n);" +
+                "if(n.scrollTop>0){n.scrollTop=0;return finish({wait:true});}}" +
+                "if(n.scrollTop+n.clientHeight<n.scrollHeight-1){n.scrollTop+=Math.max(1,n.clientHeight*0.8);return finish({wait:true});}}" +
+                "return finish(search&&(!rows.size||session.more.size&&session.settling++<2)?{wait:true}:{result:'model item not shown'});})()";
         }
 
         /** Type the prompt in through the editor, so pages that ignore a set value register it. */

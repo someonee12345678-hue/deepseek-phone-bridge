@@ -112,6 +112,20 @@ class DiagnosticsPublisherTests(unittest.TestCase):
         self.assertLessEqual(len(pretty), 6000)
         self.assertEqual(json.loads(pretty)["mode_label"], "Fast")
 
+    def test_large_model_menu_keeps_the_pick_and_notice(self):
+        pick = {"label": "Qwen4-Max", "locked": True, "aria-disabled": "true"}
+        item = {"label": "甲" * 40, "class": "a" * 80}
+        bridge.atomic_json(self.path, {
+            "header": ["long header " * 500],
+            "model_menu": {"items": [pick] + [item] * 29, "notices": ["Usage limit reached"]},
+        })
+        self.publisher.tick()
+        payload = self.github.comments[0]["body"].split("\n", 2)[2].rsplit("\n", 1)[0]
+        self.assertLessEqual(len(payload), 6000)
+        menu = json.loads(payload)["model_menu"]
+        self.assertEqual(menu["items"][0], pick)
+        self.assertEqual(menu["notices"], ["Usage limit reached"])
+
 
 class RoutingTests(unittest.TestCase):
     def test_issue_prompt_footer_handling(self):

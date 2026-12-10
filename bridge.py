@@ -457,11 +457,14 @@ class DiagnosticsPublisher:
 
         if len(pretty) > 6000:
             data["truncated"] = True
-            for key in ("header", "events"):
-                entries = data.get(key)
+            menu = data.get("model_menu")
+            menu_items = menu.get("items") if isinstance(menu, dict) else None
+            if menu_items:
+                pretty = json.dumps(data, ensure_ascii=True, separators=(",", ":"))
+            for entries in (data.get("header"), data.get("events"), menu_items):
                 while isinstance(entries, list) and entries and len(pretty) > 6000:
                     entries.pop()
-                    pretty = json.dumps(data, indent=2, ensure_ascii=True)
+                    pretty = json.dumps(data, ensure_ascii=True, separators=(",", ":"))
             if len(pretty) > 6000:
                 pretty = json.dumps({"truncated": True}, indent=2)
         marker = f"{DIAGNOSTICS_MARKER}{digest} -->"
