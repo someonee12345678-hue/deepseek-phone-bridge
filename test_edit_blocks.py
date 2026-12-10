@@ -106,7 +106,12 @@ class EditBlockTests(unittest.TestCase):
 
 
 class ReaskTests(unittest.TestCase):
+    def setUp(self):
+        self.now = bridge.DEEPSEEK_RESUME_AT
+        self.enterContext(patch.object(bridge.time, "time", side_effect=lambda: self.now))
+
     def run_issue(self, root, checkout, base, state, state_path, reply_text):
+        self.now += bridge.HANDOFF_INTERVAL_SECONDS
         issue = {"number": 73, "title": "[DeepSeek-Code] made-up change", "author": {"login": "owner"},
                  "body": f"{bridge.PROTOCOL}\nTARGET: {TARGET}\nFILES: app.py\nPROMPT:\nChange greet."}
         input_dir, output_dir = root / "in", root / "out"

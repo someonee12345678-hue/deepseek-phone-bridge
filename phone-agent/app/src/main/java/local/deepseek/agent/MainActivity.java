@@ -353,11 +353,9 @@ public class MainActivity extends Activity {
         "return ('composer='+(c?cls(c):'none')+' chars='+(c?(c.value||c.innerText||'').length:0)" +
         "+' buttons='+b.join(',')+(t?' popup='+t:'')).slice(0,350);})()";
     private static final long SEND_BUTTON_TIMEOUT_MS = 10000;
-    private static final long QWEN_REFILL_AFTER_MS = 3000;
     private static final long QWEN_MODEL_LIST_TIMEOUT_MS = 8000;
     private static final long SUBMIT_VERIFY_POLL_MS = 500;
     private static final long SUBMIT_VERIFY_TIMEOUT_MS = 10000;
-    private static final long FALLBACK_VERIFY_TIMEOUT_MS = 6000;
     // Held requests retry by themselves: after 1, 3 and 10 minutes. Then they stay held and the
     // reason is written next to the reply as <name>_<hash8>.failed, so the bridge reports it on GitHub.
     private static final long[] AUTO_RETRY_DELAYS_MS = {60_000L, 180_000L, 600_000L};
@@ -552,6 +550,7 @@ public class MainActivity extends Activity {
             "Show the Termux access log",
             "Allow automatic reopening",
             "Qwen model log",
+            "Resume handoffs after a site warning",
         };
         new AlertDialog.Builder(this)
             .setTitle("More")
@@ -568,6 +567,7 @@ public class MainActivity extends Activity {
                 else if (which == 8) new AlertDialog.Builder(this).setTitle("Qwen model log")
                         .setMessage(getSharedPreferences(PREFS, MODE_PRIVATE).getString("qwen_events", "No Qwen events recorded."))
                         .setPositiveButton("OK", null).show();
+                else if (which == 9) resumeAfterSiteWarning();
                 else startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                         Uri.parse("package:" + getPackageName())));
             })
@@ -742,7 +742,7 @@ public class MainActivity extends Activity {
         stopService(new Intent(this, WatchService.class));
         runButton.setText("Start watching");
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        showStatus("Paused. Any request that was running is sent again, in a new chat, when watching restarts.");
+        showStatus("Paused. Requests interrupted before sending will resume when watching restarts.");
     }
 
     /** The watcher asks per chatbot: is that chatbot's page ready and free? */
@@ -804,8 +804,8 @@ public class MainActivity extends Activity {
         int stableTicks = 0;
         int responseTicks = 0;
         int userMessagesBeforeSend = 0;
-        int sendStrategy = 0;
-        boolean refilled = false;
+        boolean sendAttempted;
+        AlertDialog reviewDialog;
         int modelTries = 0;
         boolean surveyed = false;
         boolean modelReloaded = false;
@@ -831,12 +831,33 @@ public class MainActivity extends Activity {
 
         /** One line for the top bar: what this chatbot is doing now. */
         String summary() {
+            if (sitePaused()) return "paused after a site warning";
+            if (reviewDialog != null) return "waiting for prompt review";
+            if (PROVIDER_DEEPSEEK.equals(provider) && System.currentTimeMillis() < ChatPolicy.DEEPSEEK_RESUME_AT)
+                return "suspended until 16 Dec 2026, 21:13 Vancouver time";
+            long wait = pacingWait();
+            if (!busy && wait > 0) return "next handoff in " + ((wait + 999) / 1000) + " s";
             if (busy && active != null) return "working on " + active.name;
             if (web == null || !pageReady) return "page loading";
             return running ? "ready, waiting for a prompt" : "ready (watching paused)";
         }
 
-        boolean canAccept() { return pageReady && !busy && !qwenRestoring && web != null; }
+        SharedPreferences preferences() {
+            return getSharedPreferences(PREFS, MODE_PRIVATE);
+        }
+
+        boolean sitePaused() {
+            return preferences().getBoolean("site_paused_" + provider, false);
+        }
+
+        long pacingWait() {
+            return ChatPolicy.waitMillis(provider, preferences().getLong("last_send_" + provider, 0),
+                    System.currentTimeMillis());
+        }
+
+        boolean canAccept() {
+            return pageReady && !busy && !qwenRestoring && web != null && !sitePaused() && pacingWait() == 0;
+        }
 
         String newChatUrl() {
             if (PROVIDER_CLAUDE.equals(provider)) return "https://claude.ai/new";
@@ -999,7 +1020,7 @@ public class MainActivity extends Activity {
                         applyViewMode();
                         load();
                     }, 1000);
-                    status("Reopening " + provider + ". Any interrupted request is sent again, in a new chat.");
+                    status("Reopening " + provider + ". Requests interrupted before sending will resume.");
                     return true;
                 }
             });
@@ -1029,7 +1050,7 @@ public class MainActivity extends Activity {
                 qwenPageGeneration++;
                 qwenModelChecked = false;
             }
-            busy = true; active = job; stableTicks = 0; responseTicks = 0; lastCandidate = ""; userMessagesBeforeSend = 0; sendStrategy = 0; refilled = false;
+            busy = true; active = job; stableTicks = 0; responseTicks = 0; lastCandidate = ""; userMessagesBeforeSend = 0; sendAttempted = false;
             modelTries = 0; modelReloaded = false; modelReport.setLength(0); surveyed = false;
             if (!getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                     .putString("state_" + job.hash, "processing").commit()) {
@@ -1039,6 +1060,42 @@ public class MainActivity extends Activity {
                 status("Could not save request state. Nothing was sent.");
                 return;
             }
+            if (PROVIDER_DEEPSEEK.equals(provider)) {
+                if (ChatPolicy.containsLegalTerms(job.name + "\n" + job.prompt)) {
+                    stopJob(job, "DeepSeek cannot receive legal content, including fictional legal matters.");
+                    return;
+                }
+                reviewDialog = new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("Review DeepSeek prompt")
+                        .setMessage("Confirm the entire prompt is free of legal content, including fictional legal matters.\n\n"
+                                + job.prompt)
+                        .setPositiveButton("Confirm and send", (dialog, which) -> {
+                            reviewDialog = null;
+                            openReviewedJob(job);
+                        })
+                        .setNegativeButton("Reject", (dialog, which) -> rejectReview(job))
+                        .setOnCancelListener(dialog -> rejectReview(job))
+                        .show();
+                return;
+            }
+            openReviewedJob(job);
+        }
+
+        void rejectReview(WatchService.Job job) {
+            reviewDialog = null;
+            if (active == job) stopJob(job, "DeepSeek prompt review was declined.");
+        }
+
+        void openReviewedJob(WatchService.Job job) {
+            if (active != job || !busy || web == null) return;
+            web.evaluateJavascript("(() => {" + ChatPolicy.WARNING_CHECK + "return 'CLEAR';})()", value -> {
+                if (active != job || !busy || siteWarning(job, parseString(value))) return;
+                if ("CLEAR".equals(parseString(value))) openJobChat(job);
+                else holdForRetry(job, "Could not check the chat page for site warnings.");
+            });
+        }
+
+        void openJobChat(WatchService.Job job) {
             handler.removeCallbacks(replyTick);
             if (PROVIDER_QWEN.equals(provider)) {
                 SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -1047,7 +1104,7 @@ public class MainActivity extends Activity {
                 if (!reason.isEmpty() && (pick.isEmpty()
                         || qwenKey(pick).equals(prefs.getString("qwen_unavailable_pick", "")))
                         && System.currentTimeMillis() < prefs.getLong("qwen_limit_until", 0)) {
-                    holdForRetry(job, reason);
+                    pauseForSiteWarning(job);
                     return;
                 }
             }
@@ -1105,8 +1162,6 @@ public class MainActivity extends Activity {
 
         void startInFreshChat(WatchService.Job job) {
             if (active != job || !busy || web == null) return;
-            handler.removeCallbacks(replyTick);
-            handler.postDelayed(replyTick, 1200);
             status("Sending: " + job.name);
             web.evaluateJavascript(readAssistantScript(), value -> {
                 if (active != job || !busy) return;
@@ -1120,18 +1175,24 @@ public class MainActivity extends Activity {
         }
 
         void submitJob(WatchService.Job job) {
-            String script = "(() => {" +
+            if (active != job || !busy || web == null) return;
+            if (sitePaused() || pacingWait() > 0) {
+                holdForRetry(job, "The handoff is paused.");
+                return;
+            }
+            String script = "(() => {" + ChatPolicy.WARNING_CHECK +
                 COMPOSER_JS +
                 "const p=" + JSONObject.quote(job.prompt) + ";" +
                 "if(e.isContentEditable){e.focus();document.execCommand('selectAll',false,null);if(!document.execCommand('insertText',false,p))e.textContent=p;}else{const s=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value')?.set;s?s.call(e,p):e.value=p;}" +
-                "e.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:p}));e.dispatchEvent(new Event('change',{bubbles:true}));" +
+                "e.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertFromPaste',data:p}));e.dispatchEvent(new Event('change',{bubbles:true}));" +
                 "const userSel='[data-message-role=user],[data-message-author-role=user],[data-role=user],[data-testid=user-message],[class*=user-message],.chat-user';" +
                 "const count=[...document.querySelectorAll(userSel)].filter(visible).length;" +
                 "return 'FILLED:'+count;})()";
             web.evaluateJavascript(script, value -> {
                 if (active != job || !busy) return;
                 String result = parseString(value);
-                if (result.contains("NO_COMPOSER")) {
+                if (siteWarning(job, result)) return;
+                if (!result.startsWith("FILLED:")) {
                     holdForRetry(job, "Couldn't identify " + provider + "'s prompt box.");
                 } else {
                     userMessagesBeforeSend = parseUserCount(result);
@@ -1142,8 +1203,13 @@ public class MainActivity extends Activity {
 
         void waitForSendButton(WatchService.Job job, long deadline) {
             if (active != job || !busy) return;
-            String script = "(() => {" +
+            String script = "(() => {" + ChatPolicy.WARNING_CHECK +
                 COMPOSER_JS +
+                (PROVIDER_DEEPSEEK.equals(provider)
+                    ? "const draft=e.isContentEditable?e.innerText:e.value;" +
+                      "if(draft.trim()!==" + JSONObject.quote(job.prompt.trim().replace("\r\n", "\n").replace('\r', '\n')) +
+                      ".trim())return 'DRAFT_CHANGED';"
+                    : "") +
                 (PROVIDER_QWEN.equals(provider) ? SEND_NEAR_JS : "const nearSend=null;") +
                 "const known=nearSend?[nearSend]:[...document.querySelectorAll('" + KNOWN_SEND_SELECTOR + "')].filter(visible);" +
                 "if(known.length){const k=known[known.length-1];const b=k.matches('button')?k:(k.querySelector('button')||k);" +
@@ -1159,41 +1225,49 @@ public class MainActivity extends Activity {
                 "if(send.disabled||send.getAttribute('aria-disabled')==='true') return 'SEND_DISABLED';" +
                 "const desc=(send.getAttribute('aria-label')||send.title||send.innerText||send.getAttribute('data-testid')||'button').replace(/\\s+/g,' ').trim().slice(0,40);" +
                 "send.focus();send.click();return 'CLICKED_SEND:'+desc;})()";
+            if (!preferences().edit()
+                    .putLong("last_send_" + provider, System.currentTimeMillis())
+                    .putString("state_" + job.hash, "send_attempted").commit()) {
+                stopJob(job, "Could not save handoff state.");
+                return;
+            }
+            sendAttempted = true;
             web.evaluateJavascript(script, value -> {
                 if (active != job || !busy) return;
                 String result = parseString(value);
-                if (result.contains("NO_COMPOSER")) {
-                    holdForRetry(job, "Couldn't identify " + provider + "'s prompt box.");
-                } else if (result.contains("CLICKED_SEND")) {
-                    String desc = result.contains(":") ? result.substring(result.indexOf(':') + 1) : "send control";
-                    status("Clicked " + desc + "; checking that " + provider + " accepted it…");
+                if (siteWarning(job, result)) return;
+                if (result.startsWith("CLICKED_SEND:")) {
+                    preferences().edit().putLong("last_send_" + provider, System.currentTimeMillis()).commit();
+                    status("Checking that " + provider + " accepted the request…");
                     verifySubmission(job, System.currentTimeMillis() + SUBMIT_VERIFY_TIMEOUT_MS);
-                } else if ((result.contains("NO_KNOWN_SEND")
-                        || (PROVIDER_QWEN.equals(provider) && result.contains("SEND_DISABLED"))) && !refilled
-                        && System.currentTimeMillis() >= deadline - SEND_BUTTON_TIMEOUT_MS + QWEN_REFILL_AFTER_MS) {
-                    // Qwen shows its send button only after the page registers text; type it in instead.
-                    refilled = true;
-                    refillByTyping(job, deadline);
-                } else if (System.currentTimeMillis() >= deadline) {
-                    holdWithDiagnostics(job, "Prompt filled, but " + provider + "'s send button never "
-                            + (result.contains("NO_KNOWN_SEND") ? "appeared" : "became enabled") + "; not sent.");
+                } else if ("SEND_DISABLED".equals(result) || "NO_KNOWN_SEND".equals(result)
+                        || "NO_SEND_BUTTON".equals(result) || "NO_COMPOSER".equals(result)) {
+                    sendAttempted = false;
+                    mark(job.hash, "processing");
+                    if (System.currentTimeMillis() >= deadline) {
+                        holdWithDiagnostics(job, "The " + provider + " send control did not become available.");
+                    } else {
+                        handler.postDelayed(() -> waitForSendButton(job, deadline), SEND_BUTTON_POLL_MS);
+                    }
                 } else {
-                    handler.postDelayed(() -> waitForSendButton(job, deadline), SEND_BUTTON_POLL_MS);
+                    stopJob(job, "DRAFT_CHANGED".equals(result) ? "The reviewed DeepSeek draft changed."
+                            : "Submission could not be verified.");
                 }
             });
         }
 
         void verifySubmission(WatchService.Job job, long deadline) {
             if (active != job || !busy) return;
-            String script = "(() => {const v=e=>!!(e&&e.getClientRects().length);" +
+            String script = "(() => {" + ChatPolicy.WARNING_CHECK + "const v=e=>!!(e&&e.getClientRects().length);" +
                 "const pe=[...document.querySelectorAll('textarea.message-input-textarea')].filter(v);" +
                 "const e=(pe.length?pe:[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(v)).slice(-1)[0];" +
                 "const t=e?(e.isContentEditable?(e.innerText||e.textContent||''):(e.value||'')):'';" +
                 "const userSel='[data-message-role=user],[data-message-author-role=user],[data-role=user],[data-testid=user-message],[class*=user-message],.chat-user';" +
                 "const count=[...document.querySelectorAll(userSel)].filter(v).length;" +
-                "return JSON.stringify({cleared:!t.trim(),count});})()";
+                "return JSON.stringify({cleared:!!e&&!t.trim(),count});})()";
             web.evaluateJavascript(script, value -> {
                 if (active != job || !busy) return;
+                if (siteWarning(job, parseString(value))) return;
                 boolean cleared = false;
                 int count = userMessagesBeforeSend;
                 try {
@@ -1209,13 +1283,9 @@ public class MainActivity extends Activity {
                         // The poller can also confirm submission when it receives a reply.
                     }
                     status("Request submitted. Waiting for " + provider + " to finish…");
+                    handler.postDelayed(replyTick, 1200);
                 } else if (System.currentTimeMillis() >= deadline) {
-                    if (sendStrategy < 2) {
-                        sendStrategy++;
-                        trySubmitFallback(job);
-                    } else {
-                        holdWithDiagnostics(job, provider + " still has the prompt in its box and no new user message appeared; it was not sent.");
-                    }
+                    stopJob(job, "Submission could not be verified.");
                 } else {
                     handler.postDelayed(() -> verifySubmission(job, deadline), SUBMIT_VERIFY_POLL_MS);
                 }
@@ -1228,9 +1298,8 @@ public class MainActivity extends Activity {
             if (job == null || web == null) return;
             boolean code = isCodeJob(job);
             if (responseTicks > 600) {
-                // Every request runs in its own new chat, so sending it again is safe: retry by itself.
-                holdForRetry(job, code ? "Incomplete reply: timed out waiting for a complete diff."
-                                       : "Timed out waiting for a finished reply.");
+                stopJob(job, code ? "Incomplete reply: timed out waiting for a complete diff."
+                                  : "Timed out waiting for a finished reply.");
                 return;
             }
             boolean observeQwen = PROVIDER_QWEN.equals(provider) && qwenModelChecked;
@@ -1238,7 +1307,12 @@ public class MainActivity extends Activity {
                 if (active != job || !busy) return;
                 try {
                     String json = parseString(value);
+                    if (siteWarning(job, json)) return;
                     JSONObject state = new JSONObject(json);
+                    if (observeQwen && state.optBoolean("limited")) {
+                        pauseForSiteWarning(job);
+                        return;
+                    }
                     if (observeQwen) {
                         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
                         observeQwenModel(prefs, state.optString("current"), state);
@@ -1280,45 +1354,9 @@ public class MainActivity extends Activity {
             } catch (Exception e) { holdUncertain("Reply was read, but output write failed: " + e.getMessage()); }
         }
 
-        /**
-         * The click did not submit. Try the Enter key, then a real tap at the send button's centre,
-         * checking after each one. Only after both fail is the request held for an automatic retry.
-         */
-        void trySubmitFallback(WatchService.Job job) {
-            if (active != job || !busy) return;
-            String script = "(() => {" +
-                COMPOSER_JS +
-                "if(" + sendStrategy + "===1){e.focus();" +
-                "for(const t of ['keydown','keypress','keyup'])e.dispatchEvent(new KeyboardEvent(t,{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true,cancelable:true}));" +
-                "return 'ENTER';}" +
-                "const composer=e.getBoundingClientRect();" +
-                "const skip=x=>{const t=((x.getAttribute('aria-label')||'')+' '+(x.title||'')+' '+(x.innerText||'')+' '+(x.getAttribute('data-testid')||'')).toLowerCase();return /attach|upload|file|paperclip|mic|voice|audio|record|deepthink|deep think|search|think|plus/.test(t)||!!x.querySelector('input[type=file]');};" +
-                (PROVIDER_QWEN.equals(provider) ? SEND_NEAR_JS : "const nearSend=null;") +
-                "const known=nearSend?[nearSend]:[...document.querySelectorAll('" + KNOWN_SEND_SELECTOR + "')].filter(visible);" +
-                "const pool=known.length?known.slice(-1):[...document.querySelectorAll('button,[role=button],[tabindex=\"0\"]')].filter(x=>visible(x)&&!skip(x)&&x.getBoundingClientRect().top>=composer.top-4);" +
-                "if(!pool.length) return 'NO_SEND_BUTTON';" +
-                "pool.sort((a,b)=>{const ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();return (rb.right-ra.right)||(rb.bottom-ra.bottom);});" +
-                "const r=pool[0].getBoundingClientRect();const x=r.left+r.width/2,y=r.top+r.height/2;" +
-                "const t=document.elementFromPoint(x,y)||pool[0];" +
-                "const o={bubbles:true,cancelable:true,clientX:x,clientY:y,view:window};" +
-                "t.dispatchEvent(new PointerEvent('pointerdown',o));t.dispatchEvent(new MouseEvent('mousedown',o));" +
-                "t.dispatchEvent(new PointerEvent('pointerup',o));t.dispatchEvent(new MouseEvent('mouseup',o));" +
-                "t.dispatchEvent(new MouseEvent('click',o));return 'POINT_CLICK';})()";
-            web.evaluateJavascript(script, value -> {
-                if (active != job || !busy) return;
-                String result = parseString(value);
-                if (result.contains("NO_COMPOSER")) {
-                    holdForRetry(job, "Couldn't identify " + provider + "'s prompt box.");
-                    return;
-                }
-                status("Send not accepted yet; trying " + (sendStrategy == 1 ? "the Enter key" : "a direct tap") + "…");
-                verifySubmission(job, System.currentTimeMillis() + FALLBACK_VERIFY_TIMEOUT_MS);
-            });
-        }
-
         final Runnable qwenIdleTick = new Runnable() {
             @Override public void run() {
-                if (destroyed || web == null || !PROVIDER_QWEN.equals(provider)) return;
+                if (destroyed || web == null || sitePaused() || !PROVIDER_QWEN.equals(provider)) return;
                 handler.postDelayed(this, QWEN_IDLE_INTERVAL_MS);
                 refreshStatus();
                 checkIdleQwen();
@@ -1326,6 +1364,7 @@ public class MainActivity extends Activity {
         };
 
         boolean qwenInputQuiet() {
+            if (sitePaused()) return false;
             return SystemClock.elapsedRealtime() - lastQwenInput >= QWEN_INPUT_GRACE_MS;
         }
 
@@ -1505,6 +1544,10 @@ public class MainActivity extends Activity {
                 if (!samePage.getAsBoolean() || qwenRestoring) return;
                 JSONObject state = qwenState(value);
                 qwenPageState = state;
+                if (state.optBoolean("limited")) {
+                    pauseForSiteWarning(null);
+                    return;
+                }
                 String seen = state.optString("current"), mode = state.optString("mode_key");
                 String skip = state.optString("skip");
                 qwenSkip = !qwenInputQuiet() ? "touched" : skip;
@@ -1753,24 +1796,26 @@ public class MainActivity extends Activity {
                     handler.postDelayed(() -> ensureQwenModel(job, deadline), 500);
                     return;
                 }
+                if (state.optBoolean("limited")) {
+                    pauseForSiteWarning(job);
+                    return;
+                }
                 String target = state.optString("target", "a Qwen4 model");
                 String current = state.optString("current", "");
                 String toast = state.optString("toast", "");
-                boolean inspectLimit = !state.optBoolean("ok") && !pinnedName.isEmpty()
-                        && state.optBoolean("checkable") && state.optBoolean("limited") && modelTries == 0;
                 if (state.optBoolean("ok") && (modelTries > 0 || modelReloaded)) {
                     qwenObserved = state.optString("observed");
                     if (!pinnedName.isEmpty()) qwenRestoreResult(prefs, "model", pinnedName, "restored before sending");
                 } else {
                     observeQwenModel(prefs, state.optString("observed"), state);
                 }
-                if (!inspectLimit && !state.optBoolean("ok") && !pinnedName.isEmpty()
+                if (!state.optBoolean("ok") && !pinnedName.isEmpty()
                         && System.currentTimeMillis() < prefs.getLong("qwen_limit_until", 0)) {
-                    holdForRetry(job, qwenLimitStatus(prefs));
+                    pauseForSiteWarning(job);
                     return;
                 }
                 long surveyedAt = prefs.getLong("qwen_menu_surveyed_at", 0);
-                if (!inspectLimit && !surveyed && !current.isEmpty()
+                if (!surveyed && !current.isEmpty()
                         && System.currentTimeMillis() - surveyedAt > QWEN_SURVEY_EVERY_MS) {
                     // Look at what Qwen's own menu offers (every 6 hours), then check again.
                     surveyed = true;
@@ -1890,7 +1935,8 @@ public class MainActivity extends Activity {
                                     .putString("qwen_unavailable_reason", result).apply();
                             qwenRestoring = false;
                             qwenRestoreResult(prefs, "model", target, result);
-                            if (job != null) holdForRetry(job, result);
+                            if (reason.equals("has a usage limit notice")) pauseForSiteWarning(job);
+                            else if (job != null) holdForRetry(job, result);
                             return;
                         }
                         if (job != null) noteModel("try" + (style + 1) + ": " + menu.optString("result", "menu unreadable"));
@@ -2051,17 +2097,6 @@ public class MainActivity extends Activity {
         }
 
         /** Type the prompt in through the editor, so pages that ignore a set value register it. */
-        void refillByTyping(WatchService.Job job, long deadline) {
-            if (active != job || !busy || web == null) return;
-            String script = "(() => {" + COMPOSER_JS +
-                "e.focus();if(e.isContentEditable){document.execCommand('selectAll',false,null);}else{e.select();}" +
-                "return document.execCommand('insertText',false," + JSONObject.quote(job.prompt) + ")?'TYPED':'TYPE_FAILED';})()";
-            status("Typing the prompt into " + provider + " so its send button appears…");
-            web.evaluateJavascript(script, value ->
-                handler.postDelayed(() -> waitForSendButton(job, deadline + QWEN_REFILL_AFTER_MS), SEND_BUTTON_POLL_MS));
-        }
-
-        /** Hold with a short description of the page: element types and classes, and any notice Qwen shows. Never the prompt. */
         void holdWithDiagnostics(WatchService.Job job, String reason) {
             if (web == null || !PROVIDER_QWEN.equals(provider)) { holdForRetry(job, reason); return; }
             web.evaluateJavascript(DIAGNOSTIC_SCRIPT, value -> {
@@ -2072,7 +2107,43 @@ public class MainActivity extends Activity {
         }
 
         /** Hold a request that was not sent, and schedule its next automatic attempt. */
+        boolean siteWarning(WatchService.Job job, String result) {
+            if (!"SITE_WARNING".equals(result)) return false;
+            pauseForSiteWarning(job);
+            return true;
+        }
+
+        void pauseForSiteWarning(WatchService.Job job) {
+            SharedPreferences.Editor edit = preferences().edit().putBoolean("site_paused_" + provider, true);
+            if (job != null) edit.putString("state_" + job.hash, "blocked");
+            if (!edit.commit()) {
+                WatchService.recordStop(MainActivity.this, "Could not persist the site warning for " + provider);
+            }
+            String reason = provider + " showed a site warning. Handoffs paused. Check the site before resuming.";
+            if (job == null) status(reason);
+            else stopJob(job, reason);
+        }
+
+        void stopJob(WatchService.Job job, String reason) {
+            preferences().edit().putString("state_" + job.hash, "blocked").commit();
+            busy = false;
+            active = null;
+            pendingFresh = null;
+            handler.removeCallbacks(replyTick);
+            try {
+                String base = job.name.replaceFirst("(?i)\\.txt$", "");
+                writeAtomically(outputTree, base + "_" + job.hash.substring(0, 8) + ".failed", reason + "\n");
+            } catch (Exception ignored) {
+                // The status line still shows the reason.
+            }
+            status(reason);
+        }
+
         void holdForRetry(WatchService.Job job, String reason) {
+            if (sendAttempted) {
+                stopJob(job, reason);
+                return;
+            }
             SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
             int tries = prefs.getInt("retries_" + job.hash, 0);
             busy = false; active = null;
@@ -2113,9 +2184,13 @@ public class MainActivity extends Activity {
             busy = false; status(message);
         }
 
-        /** Each request runs in its own new chat, so an interrupted one is safe to send again. */
+        /** Requeue only interruptions before the send attempt. */
         void holdActive() {
-            if (active != null && busy) requeueNow(active.hash);
+            if (reviewDialog != null) {
+                reviewDialog.dismiss();
+                reviewDialog = null;
+            }
+            if (active != null && busy && !sendAttempted) requeueNow(active.hash);
             busy = false;
             active = null;
             pendingFresh = null;
@@ -2128,6 +2203,7 @@ public class MainActivity extends Activity {
          * input or a sign-in flow. Return a health line during the pause or after a minute of load trouble.
          */
         String checkPage(long now) {
+            if (sitePaused()) return null;
             long elapsed = SystemClock.elapsedRealtime();
             boolean signIn = isSignInUrl(web == null ? null : web.getUrl());
             if (!signIn) signInSeenAt = -1L;
@@ -2205,7 +2281,7 @@ public class MainActivity extends Activity {
     }
 
     private String readStateScript(boolean code, boolean observeQwen) {
-        return "(() => {const ss=['[data-message-role=assistant]','[data-message-author-role=assistant]','[data-role=assistant]','[data-testid=chat-message]','.font-claude-response','.ds-markdown','.chat-assistant #response-content-container','.chat-assistant','[class*=markdown]'];" +
+        return "(() => {" + ChatPolicy.WARNING_CHECK + "const ss=['[data-message-role=assistant]','[data-message-author-role=assistant]','[data-role=assistant]','[data-testid=chat-message]','.font-claude-response','.ds-markdown','.chat-assistant #response-content-container','.chat-assistant','[class*=markdown]'];" +
             "let a=[];for(const s of ss){a=[...document.querySelectorAll(s)].filter(e=>e.getClientRects().length).filter(e=>(e.innerText||'').trim());if(a.length)break;}" +
             "const message=a.length?a[a.length-1]:null;const rendered=message?(message.innerText||''):'';let answer=rendered,complete=false;" +
             (code ? PATCH_COMPLETENESS_SCRIPT +
@@ -2254,6 +2330,30 @@ public class MainActivity extends Activity {
 
     private void mark(String hash, String state) {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("state_" + hash, state).apply();
+    }
+
+    private void resumeAfterSiteWarning() {
+        List<ChatSlot> paused = new ArrayList<>();
+        for (ChatSlot slot : slots) if (slot.sitePaused()) paused.add(slot);
+        if (paused.isEmpty()) {
+            showStatus("No providers are paused by site warnings.");
+            return;
+        }
+        String[] names = paused.stream().map(slot -> slot.provider).toArray(String[]::new);
+        new AlertDialog.Builder(this)
+                .setTitle("Select a provider whose site warning has cleared")
+                .setItems(names, (dialog, which) -> {
+                    ChatSlot slot = paused.get(which);
+                    SharedPreferences.Editor edit = slot.preferences().edit().remove("site_paused_" + slot.provider);
+                    if (PROVIDER_QWEN.equals(slot.provider)) edit.remove("qwen_limit_until");
+                    if (edit.commit()) {
+                        slot.status("Handoffs resumed for " + slot.provider + ". Requests stopped by a warning stay blocked.");
+                        slot.handler.removeCallbacks(slot.qwenIdleTick);
+                        if (PROVIDER_QWEN.equals(slot.provider))
+                            slot.handler.postDelayed(slot.qwenIdleTick, QWEN_IDLE_INTERVAL_MS);
+                    } else slot.status("Could not save the handoff setting.");
+                })
+                .setNegativeButton("Cancel", null).show();
     }
 
     private void retryHeld() {
