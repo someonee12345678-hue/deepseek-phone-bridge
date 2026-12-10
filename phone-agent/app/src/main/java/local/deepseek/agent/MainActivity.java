@@ -100,6 +100,17 @@ public class MainActivity extends Activity {
         "if(!c.length) return 'NOT_FOUND';const t=c[0];t.click();" +
         "return 'CLICKED:'+(t.tagName||'').toLowerCase()+'.'+String(t.getAttribute('class')||'').trim().split(/\\s+/).slice(0,2).join('.');})()";
     private static final String KNOWN_SEND_SELECTOR = ".message-input-right-button-send,#send-message-button";
+    // Qwen only (0.6.4): Qwen's new-chat page has more than one prompt box, each with its own send control
+    // (.message-input-right-button-send, .chat-prompt-send-button, button.send-button). Taking the last send
+    // control on the page clicked one that didn't belong to the box we filled, so 9 Dec 18:16 jobs #98-#100
+    // all held with "still has the prompt in its box". Now the send control is looked for next to the filled box
+    // first: up through the box's parents, the nearest one wins.
+    private static final String SEND_NEAR_JS =
+        "const sendSel='" + KNOWN_SEND_SELECTOR + ",.chat-prompt-send-button,button.send-button,[class*=send-button],[aria-label*=Send],[aria-label*=send]';" +
+        "const nearSend=(()=>{let a=e;for(let i=0;i<10&&a&&a.parentElement;i++){a=a.parentElement;" +
+        "const c=[...a.querySelectorAll(sendSel)].filter(visible);if(c.length)return c[c.length-1];" +
+        "const ic=[...a.querySelectorAll('.icon-send,[class*=icon-send]')].filter(visible);" +
+        "if(ic.length){const x=ic[ic.length-1];return x.closest('button,[role=button],[class*=send]')||x;}}return null;})();";
     // Before every Qwen job the app checks which model the new chat opened with (Micah, 9 Dec 13:43:
     // "Qwen4 keeps changing to lower model on its own"). It takes the newest text model the account lists
     // in /api/models (highest Qwen version, Max first, so Qwen4-Max when offered), switches to it in
@@ -840,10 +851,11 @@ public class MainActivity extends Activity {
             if (active != job || !busy) return;
             String script = "(() => {" +
                 COMPOSER_JS +
-                "const known=[...document.querySelectorAll('" + KNOWN_SEND_SELECTOR + "')].filter(visible);" +
+                (PROVIDER_QWEN.equals(provider) ? SEND_NEAR_JS : "const nearSend=null;") +
+                "const known=nearSend?[nearSend]:[...document.querySelectorAll('" + KNOWN_SEND_SELECTOR + "')].filter(visible);" +
                 "if(known.length){const k=known[known.length-1];const b=k.matches('button')?k:(k.querySelector('button')||k);" +
                 "if(b.disabled||b.getAttribute('aria-disabled')==='true'||/disabled/i.test(String(k.getAttribute('class')||'')+' '+String(b.getAttribute('class')||''))) return 'SEND_DISABLED';" +
-                "if(b.focus)b.focus();b.click();return 'CLICKED_SEND:known send button';}" +
+                "if(b.focus)b.focus();b.click();return 'CLICKED_SEND:'+(nearSend?'the send button by the prompt box':'known send button');}" +
                 (PROVIDER_QWEN.equals(provider) ? "return 'NO_KNOWN_SEND';" : "") +
                 "const composer=e.getBoundingClientRect();" +
                 "const skip=x=>{const t=((x.getAttribute('aria-label')||'')+' '+(x.title||'')+' '+(x.innerText||'')+' '+(x.getAttribute('data-testid')||'')).toLowerCase();return /attach|upload|file|paperclip|mic|voice|audio|record|deepthink|deep think|search|think|plus/.test(t)||!!x.querySelector('input[type=file]');};" +
@@ -982,7 +994,8 @@ public class MainActivity extends Activity {
                 "return 'ENTER';}" +
                 "const composer=e.getBoundingClientRect();" +
                 "const skip=x=>{const t=((x.getAttribute('aria-label')||'')+' '+(x.title||'')+' '+(x.innerText||'')+' '+(x.getAttribute('data-testid')||'')).toLowerCase();return /attach|upload|file|paperclip|mic|voice|audio|record|deepthink|deep think|search|think|plus/.test(t)||!!x.querySelector('input[type=file]');};" +
-                "const known=[...document.querySelectorAll('" + KNOWN_SEND_SELECTOR + "')].filter(visible);" +
+                (PROVIDER_QWEN.equals(provider) ? SEND_NEAR_JS : "const nearSend=null;") +
+                "const known=nearSend?[nearSend]:[...document.querySelectorAll('" + KNOWN_SEND_SELECTOR + "')].filter(visible);" +
                 "const pool=known.length?known.slice(-1):[...document.querySelectorAll('button,[role=button],[tabindex=\"0\"]')].filter(x=>visible(x)&&!skip(x)&&x.getBoundingClientRect().top>=composer.top-4);" +
                 "if(!pool.length) return 'NO_SEND_BUTTON';" +
                 "pool.sort((a,b)=>{const ra=a.getBoundingClientRect(),rb=b.getBoundingClientRect();return (rb.right-ra.right)||(rb.bottom-ra.bottom);});" +
