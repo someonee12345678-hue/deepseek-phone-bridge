@@ -1,3 +1,4 @@
+import json
 import subprocess
 import tempfile
 import unittest
@@ -10,6 +11,106 @@ import job_protocol
 
 TARGET = "someonee12345678-hue/apccs"
 QUEUE = "someonee12345678-hue/example-private-queue"
+
+
+class FakeDiagnosticsGitHub:
+    def __init__(self):
+        self.issues = []
+        self.comments = []
+        self.writes = []
+        self.fail_after_comment = False
+
+    def list_issues(self, repo):
+        assert repo == bridge.DIAGNOSTICS_REPO
+        return self.issues
+
+    def api(self, args):
+        method = args[args.index("-X") + 1]
+        endpoint = args[args.index("-X") + 2]
+        if method == "GET":
+            return [self.comments]
+        self.writes.append((method, endpoint))
+        if endpoint.endswith("/issues"):
+            issue = {"number": 7, "title": args[-1].removeprefix("title=")}
+            self.issues.append(issue)
+            return issue
+        body = args[-1].removeprefix("body=")
+        if method == "POST":
+            comment = {"id": 42, "body": body}
+            self.comments.append(comment)
+            if self.fail_after_comment:
+                raise bridge.BridgeError("connection lost after posting")
+            return comment
+        assert endpoint.endswith("/issues/comments/42")
+        self.comments[0]["body"] = body
+        return self.comments[0]
+
+
+class DiagnosticsPublisherTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        self.path = self.folder / bridge.DIAGNOSTICS_FILE
+        self.github = FakeDiagnosticsGitHub()
+        self.now = 100
+        self.publisher = self.new_publisher()
+
+    def new_publisher(self):
+        return bridge.DiagnosticsPublisher(self.folder, self.github.api,
+                                           self.github.list_issues, lambda: self.now)
+
+    def test_creates_once_then_edits_only_when_changed(self):
+        self.path.write_text('{"mode_label": "Fast"}')
+        self.publisher.tick()
+        self.assertEqual(len(self.github.issues), 1)
+        self.assertEqual(self.github.issues[0]["title"], bridge.DIAGNOSTICS_TITLE)
+        self.assertEqual(len(self.github.comments), 1)
+        self.assertEqual([method for method, _ in self.github.writes], ["POST", "POST"])
+
+        self.now += 600
+        self.publisher.tick()
+        self.new_publisher().tick()
+        self.assertEqual(len(self.github.writes), 2)
+
+        self.path.write_text('{"mode_label": "Thinking"}')
+        self.now += 599
+        self.publisher.tick()
+        self.assertEqual(len(self.github.writes), 2)
+        self.now += 1
+        self.publisher.tick()
+        self.assertEqual(len(self.github.issues), 1)
+        self.assertEqual(len(self.github.comments), 1)
+        self.assertEqual(self.github.writes[-1][0], "PATCH")
+        self.assertIn('"mode_label": "Thinking"', self.github.comments[0]["body"])
+
+    def test_missing_broken_and_non_object_files_are_ignored(self):
+        self.publisher.tick()
+        for broken in (b"{", b"\xff", b"[]", b'{"time": NaN}'):
+            self.path.write_bytes(broken)
+            self.now += 600
+            self.publisher.tick()
+        self.assertEqual(self.github.writes, [])
+
+    def test_redacts_and_recovers_after_lost_post_response(self):
+        self.path.write_text('{"events": ["ghp_example", "Bearer abc", "a@b.com"], "token": "abc"}')
+        self.github.fail_after_comment = True
+        with patch("sys.stderr"):
+            self.publisher.tick()
+        self.now += 600
+        self.publisher.tick()
+        self.assertEqual(len(self.github.writes), 2)
+        body = self.github.comments[0]["body"]
+        for secret in ("ghp_example", "Bearer abc", "a@b.com", '"abc"'):
+            self.assertNotIn(secret, body)
+        self.assertEqual(body.count("[redacted]"), 4)
+
+    def test_large_snapshot_is_valid_json_within_the_limit(self):
+        bridge.atomic_json(self.path, {"mode_label": "Fast", "header": ["short label " * 500]})
+        self.publisher.tick()
+        pretty = self.github.comments[0]["body"].split("\n", 2)[2].rsplit("\n", 1)[0]
+        self.assertLessEqual(len(pretty), 6000)
+        self.assertEqual(json.loads(pretty)["mode_label"], "Fast")
 
 
 class RoutingTests(unittest.TestCase):

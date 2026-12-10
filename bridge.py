@@ -26,6 +26,7 @@ from job_protocol import (
     CODE_TITLE_PREFIX as GENERIC_CODE_TITLE_PREFIX,
     TEXT_TITLE_PREFIX as GENERIC_TEXT_TITLE_PREFIX,
     ProtocolError,
+    SECRET_MARKERS,
     parse_generic_job,
 )
 
@@ -47,6 +48,19 @@ POLL_BACKOFF_MAX_SECONDS = 300
 # Heartbeat for the Folder Agent's red / amber / green bar (5 Dec 2026). Written into the shared
 # folder after every GitHub check. It is not a .txt file, so the app never takes it as a prompt.
 STATUS_FILE = "bridge-status.json"
+DIAGNOSTICS_FILE = "qwen-diagnostics.json"
+DIAGNOSTICS_REPO = f"{TARGET_OWNER}/deepseek-phone-bridge"
+DIAGNOSTICS_TITLE = "Folder Agent diagnostics (auto)"
+DIAGNOSTICS_INTERVAL = 600
+DIAGNOSTICS_MARKER = "<!-- folder-agent-qwen-diagnostics:"
+_DIAGNOSTIC_SECRET_RE = re.compile(
+    r"-----BEGIN[^\r\n]*-----[\s\S]*?(?:-----END[^\r\n]*-----|$)|"
+    r"(?:" + "|".join(re.escape(marker) for marker in SECRET_MARKERS) + r")[\w.-]*|"
+    r"\b(?:gh[ousr]_|xox[baprs]-|AKIA|ASIA)[\w-]+|"
+    r"\bBearer\s+[\w.+/=-]+|[\w.+-]+@[\w.-]+\.[a-z]{2,}|"
+    r"\b(?:token|password|secret|api[_ -]?key)\s*[:=]\s*[^\s,;]+|"
+    r"\b[a-z0-9_+/=-]{32,}\b", re.IGNORECASE,
+)
 # In-app updates (6 Dec 2026): after each APK build, a copy plus this note goes into the shared folder,
 # so the Folder Agent can show an "Install update" button. Neither name ends in .txt, so the app
 # never takes them as prompts.
@@ -129,11 +143,11 @@ def publish_smoke_reply(checkout, response, number, title, queue_repo, pinned_he
                               target=SMOKE_TARGET, pinned_head=pinned_head)
 
 
-def run_gh(args: list[str], *, check: bool = True) -> str:
+def run_gh(args: list[str], *, check: bool = True, timeout: int | None = None) -> str:
     try:
         proc = subprocess.run(
             ["gh", *args], text=True, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, check=False,
+            stderr=subprocess.PIPE, check=False, timeout=timeout,
         )
     except FileNotFoundError as exc:
         raise BridgeError("GitHub CLI 'gh' is not installed in Termux.") from exc
@@ -143,8 +157,8 @@ def run_gh(args: list[str], *, check: bool = True) -> str:
     return proc.stdout.strip()
 
 
-def gh_json(args: list[str]) -> Any:
-    raw = run_gh(args)
+def gh_json(args: list[str], *, timeout: int | None = None) -> Any:
+    raw = run_gh(args, timeout=timeout) if timeout else run_gh(args)
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -363,12 +377,13 @@ def issue_author_has_write_access(repo: str, author: str, owner: str) -> bool:
     return permission in {"write", "maintain", "admin"}
 
 
-def list_issues(repo: str) -> list[dict[str, Any]]:
+def list_issues(repo: str, *, timeout: int | None = None) -> list[dict[str, Any]]:
     # gh issue list uses GraphQL; use REST so polling avoids that endpoint.
-    pages = gh_json([
+    args = [
         "api", "--paginate", "--slurp", "--method", "GET", f"repos/{repo}/issues",
         "-f", "state=open", "-F", "per_page=100",
-    ])
+    ]
+    pages = gh_json(args, timeout=timeout) if timeout else gh_json(args)
     if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
         raise BridgeError("GitHub REST issue list was not a JSON page array.")
     issues: list[dict[str, Any]] = []
@@ -385,6 +400,85 @@ def list_issues(repo: str) -> list[dict[str, Any]]:
                 "author": {"login": user.get("login", "") if isinstance(user, dict) else ""},
             })
     return issues
+
+
+def redact_diagnostics(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            redact_diagnostics(key): (
+                "[redacted]" if re.search(
+                    r"token|password|secret|authorization|cookie|api.?key", key, re.IGNORECASE
+                ) else redact_diagnostics(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_diagnostics(item) for item in value]
+    if isinstance(value, str):
+        return _ADDRESS_RE.sub("[address]", _DIAGNOSTIC_SECRET_RE.sub("[redacted]", value))
+    return value
+
+
+class DiagnosticsPublisher:
+    def __init__(self, folder: Path, api=None, issues=None, clock=time.monotonic):
+        self.path = folder / DIAGNOSTICS_FILE
+        self.api = api if api is not None else lambda args: gh_json(args, timeout=20)
+        self.issues = issues if issues is not None else lambda repo: list_issues(repo, timeout=20)
+        self.clock = clock
+        self.next_check = 0
+        self.last_digest = None
+
+    def tick(self, open_issues=None):
+        now = self.clock()
+        if now < self.next_check:
+            return
+        self.next_check = now + DIAGNOSTICS_INTERVAL
+        try:
+            raw = self.path.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest == self.last_digest:
+                return
+            value = json.loads(raw)
+            if not isinstance(value, dict):
+                return
+            data = redact_diagnostics(value)
+            pretty = json.dumps(data, indent=2, ensure_ascii=True, allow_nan=False)
+        except (ValueError, OSError, RecursionError):
+            return
+
+        if len(pretty) > 6000:
+            data["truncated"] = True
+            for key in ("header", "events"):
+                entries = data.get(key)
+                while isinstance(entries, list) and entries and len(pretty) > 6000:
+                    entries.pop()
+                    pretty = json.dumps(data, indent=2, ensure_ascii=True)
+            if len(pretty) > 6000:
+                pretty = json.dumps({"truncated": True}, indent=2)
+        marker = f"{DIAGNOSTICS_MARKER}{digest} -->"
+        fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", pretty)), default=0))
+        body = f"{marker}\n{fence}json\n{pretty}\n{fence}"
+        repo = f"repos/{DIAGNOSTICS_REPO}"
+        try:
+            issues = self.issues(DIAGNOSTICS_REPO) if open_issues is None else open_issues
+            number = next((issue["number"] for issue in issues
+                           if issue.get("title") == DIAGNOSTICS_TITLE), None)
+            if number is None:
+                number = self.api(["api", "-X", "POST", f"{repo}/issues",
+                                   "-f", f"title={DIAGNOSTICS_TITLE}"])["number"]
+            endpoint = f"{repo}/issues/{number}/comments"
+            pages = self.api(["api", "--paginate", "--slurp", "-X", "GET",
+                              endpoint, "-F", "per_page=100"])
+            comment = next((item for page in pages for item in page
+                            if (item.get("body") or "").startswith(DIAGNOSTICS_MARKER)), None)
+            if comment is None:
+                self.api(["api", "-X", "POST", endpoint, "-f", f"body={body}"])
+            elif not comment["body"].startswith(marker + "\n"):
+                self.api(["api", "-X", "PATCH", f"{repo}/issues/comments/{comment['id']}",
+                          "-f", f"body={body}"])
+            self.last_digest = digest
+        except (BridgeError, OSError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+            print(f"{stamp()} Diagnostics publish warning: {public_error(exc)}", file=sys.stderr)
 
 
 def existing_result_marker(repo: str, issue_number: int, marker: str) -> bool:
@@ -1096,6 +1190,7 @@ def main() -> int:
         except BlockingIOError as exc:
             raise BridgeError("Another poller is using this state file.") from exc
         state = read_state(args.state)
+        diagnostics = DiagnosticsPublisher(args.input)
         failure_streak = 0
         open_numbers: set[int] = set()
         health = {"pid": os.getpid(), "started_at": round(time.time(), 1),
@@ -1107,8 +1202,11 @@ def main() -> int:
             try:
                 issues = list_issues(args.repo)
                 open_numbers = {i["number"] for i in issues if isinstance(i.get("number"), int)}
+                diagnostics.tick(issues if args.repo.casefold() == DIAGNOSTICS_REPO else None)
                 for issue in sorted(issues, key=lambda x: x.get("number", 0)):
                     try:
+                        if issue.get("title") == DIAGNOSTICS_TITLE:
+                            continue
                         if (issue.get("title") or "").strip() == BUILD_TITLE:
                             process_apk_issue(issue, args.repo, args.owner, state, args.state, source, approved_head,
                                               update_folder=args.input)
