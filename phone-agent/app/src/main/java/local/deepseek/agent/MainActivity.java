@@ -125,6 +125,52 @@ public class MainActivity extends Activity {
     // never moves Qwen off a model at least as new as its target, and when it has to switch back it
     // returns to this one (Micah, 9 Dec 16:14: "when I manually select qwen4 it doesn't ... stay").
     private static final String PINNED_PLACEHOLDER = "__PB_PINNED__";
+    // 0.6.4: the model shown on the page when a job starts, before the app opens a new chat. If it isn't the
+    // one the app itself set last, Micah picked it by hand (9 Dec 18:57: "Qwen keeps switching to cheaper model").
+    private static final String QWEN_CURRENT_SCRIPT = "(() => {const vis=e=>!!(e&&e.getClientRects().length);" +
+        "const t=[...document.querySelectorAll('button,[role=button],[role=combobox],span,div,p')].filter(e=>vis(e)&&e.children.length<=3)" +
+        ".map(e=>(e.innerText||'').replace(/\\s+/g,' ').trim()).find(t=>/^qwen[\\s-]*\\d[\\w .-]*$/i.test(t)&&t.length<30);return t||'';})()";
+    /** Qwen model order: major version, then tier (Max > Plus > plain > Turbo/Flash/Lite/Mini/Coder), then minor version. */
+    static double qwenVer(String name) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("qwen[\\s-]*(\\d+(?:\\.\\d+)?)",
+                java.util.regex.Pattern.CASE_INSENSITIVE).matcher(name == null ? "" : name);
+        return m.find() ? Double.parseDouble(m.group(1)) : 0;
+    }
+
+    static int qwenTier(String name) {
+        String s = name == null ? "" : name.toLowerCase(java.util.Locale.ROOT);
+        if (s.contains("max")) return 4;
+        if (s.contains("plus")) return 3;
+        if (s.matches("(?s).*(turbo|flash|lite|mini|coder|small|tiny).*")) return 1;
+        return 2;
+    }
+
+    static int qwenCompare(String a, String b) {
+        int c = Integer.compare((int) Math.floor(qwenVer(a)), (int) Math.floor(qwenVer(b)));
+        if (c != 0) return c;
+        c = Integer.compare(qwenTier(a), qwenTier(b));
+        return c != 0 ? c : Double.compare(qwenVer(a), qwenVer(b));
+    }
+
+    static String qwenKey(String name) {
+        return name == null ? "" : name.toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z0-9.]", "");
+    }
+
+    /** The best text model among the names Qwen's menu showed, or "" when none are known. */
+    static String bestKnownQwen(String menuNamesJson) {
+        String best = "";
+        try {
+            JSONArray names = new JSONArray(menuNamesJson);
+            for (int i = 0; i < names.length(); i++) {
+                String n = names.optString(i, "");
+                if (qwenVer(n) <= 0) continue;
+                if (n.toLowerCase(java.util.Locale.ROOT).matches("(?s).*(image|video|\\bvl\\b|omni|audio|tts|asr|realtime).*")) continue;
+                if (best.isEmpty() || qwenCompare(n, best) > 0) best = n;
+            }
+        } catch (Exception ignored) {}
+        return best;
+    }
+
     private static final String QWEN_MODEL_SCRIPT = "(() => {" +
         "const vis=e=>!!(e&&e.getClientRects().length);" +
         "if(window.__pbModels===undefined){window.__pbModels='pending';" +
@@ -137,13 +183,17 @@ public class MainActivity extends Activity {
         "const extra=" + MENU_NAMES_PLACEHOLDER + ".filter(n=>!api.some(m=>m.name.toLowerCase()===String(n).toLowerCase())).map(n=>({id:'',name:String(n)}));" +
         "const list=api.concat(extra);" +
         "const norm=t=>(t||'').replace(/\\s+/g,' ').trim().toLowerCase();" +
+        "const rv=n=>{const x=String(n||'').match(/qwen[\\s-]*(\\d+(?:\\.\\d+)?)/i);return x?parseFloat(x[1]):0;};" +
+        "const rt=n=>{const s=String(n||'').toLowerCase();return /max/.test(s)?4:/plus/.test(s)?3:/turbo|flash|lite|mini|coder|small|tiny/.test(s)?1:2;};" +
+        "const rcmp=(a,b)=>(Math.floor(rv(a))-Math.floor(rv(b)))||(rt(a)-rt(b))||(rv(a)-rv(b));" +
+        "const rkey=t=>String(t||'').toLowerCase().replace(/[^a-z0-9.]/g,'');" +
         "const ver=m=>{const x=(m.name+' '+m.id).match(/qwen[\\s-]*(\\d+(?:\\.\\d+)?)/i);return x?parseFloat(x[1]):0;};" +
         "const best=list.filter(m=>!/image|video|\\bvl\\b|omni|audio|tts|asr|realtime/i.test(m.name+' '+m.id))" +
-        ".sort((a,b)=>(ver(b)-ver(a))||((/max/i.test(b.name)?1:0)-(/max/i.test(a.name)?1:0))||(a.name.length-b.name.length));" +
+        ".sort((a,b)=>rcmp(b.name+' '+b.id,a.name+' '+a.id)||(a.name.length-b.name.length));" +
         "const verOf=n=>{const x=String(n||'').match(/qwen[\\s-]*(\\d+(?:\\.\\d+)?)/i);return x?parseFloat(x[1]):0;};" +
         "const pinned=" + PINNED_PLACEHOLDER + ";" +
         "let target=best.length?best[0].name:'';" +
-        "if(pinned&&verOf(pinned)>=verOf(target)) target=pinned;" +
+        "if(pinned) target=pinned;" +
         "const shown=[...document.querySelectorAll('button,[role=button],[role=combobox],span,div,p')]" +
         ".filter(e=>vis(e)&&e.children.length<=3).map(e=>norm(e.innerText)).filter(t=>t&&t.length<40);" +
         "const named=shown.map(t=>list.find(m=>norm(m.name)===t)).find(Boolean);" +
@@ -153,10 +203,10 @@ public class MainActivity extends Activity {
         ".find(t=>/^qwen[\\s-]*\\d[\\w .-]*$/i.test(t)&&t.length<30);current=raw||'';}" +
         "const toast=[...document.querySelectorAll('[role=alert],[class*=toast],[class*=notice],[class*=notification]')]" +
         ".filter(vis).map(e=>(e.innerText||'').replace(/\\s+/g,' ').trim()).filter(Boolean)[0]||'';" +
-        "const ok=target?(norm(current)===norm(target)||(current&&verOf(current)>=verOf(target))):shown.some(t=>/^qwen[\\s-]*4/i.test(t));" +
-        "const pin=(current&&verOf(current)>0&&verOf(current)>=verOf(target))?current:'';" +
+        "const ok=target?(rkey(current)===rkey(target)||(!pinned&&!!current&&rcmp(current,target)>=0)):shown.some(t=>/^qwen[\\s-]*4/i.test(t));" +
+        "const pin='';" +
         "return JSON.stringify({wait:false,target:target||'a Qwen4 model',current,ok,checkable:!!(target&&current)," +
-        "targetId:best.length?best[0].id:'',currentId:named?named.id:''," +
+        "targetId:(list.find(m=>rkey(m.name)===rkey(target))||{}).id||'',currentId:named?named.id:''," +
         "canPick:!!(target&&current),pin,toast:toast.slice(0,150),listed:list.length});})()";
     private static final String DIAGNOSTIC_SCRIPT = "(() => {" +
         "const vis=e=>!!(e&&e.getClientRects().length);" +
@@ -762,7 +812,7 @@ public class MainActivity extends Activity {
             if (PROVIDER_QWEN.equals(provider) && pageReady) {
                 // Keep the page, and with it the model picked in it: a page load puts Qwen back on its
                 // default model (Micah, 9 Dec 15:31: "ensure that it stays on there and doesn't switch").
-                openQwenChatInPage(job);
+                readHandPick(job, () -> openQwenChatInPage(job));
                 return;
             }
             reloadForFreshChat(job);
@@ -1018,6 +1068,34 @@ public class MainActivity extends Activity {
         }
 
         /**
+         * Qwen only, before the new chat: a model on the page that the app didn't set was picked by hand.
+         * It becomes the pick the app keeps (switching back to it whenever Qwen falls back), as long as it
+         * is not lower than the current pick, or, with no pick yet, the best model Qwen's menu offers. So
+         * Qwen's own fallback to a cheaper model is never mistaken for a hand pick. 0.6.3 pins are cleared
+         * once, because 0.6.3 could pin a cheaper model of the same version (Qwen4-Plus for Qwen4-Max).
+         */
+        void readHandPick(WatchService.Job job, Runnable next) {
+            web.evaluateJavascript(QWEN_CURRENT_SCRIPT, value -> {
+                if (active != job || !busy || web == null) return;
+                SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+                if (prefs.getInt("qwen_pick_rules", 0) < 2) {
+                    prefs.edit().remove("qwen_pinned").putInt("qwen_pick_rules", 2).apply();
+                }
+                String seen = parseString(value).trim();
+                String pinned = prefs.getString("qwen_pinned", "");
+                String appSet = prefs.getString("qwen_app_set", "");
+                if (!seen.isEmpty() && !qwenKey(seen).equals(qwenKey(appSet)) && !qwenKey(seen).equals(qwenKey(pinned))) {
+                    String bar = pinned.isEmpty() ? bestKnownQwen(prefs.getString("qwen_menu_names", "[]")) : pinned;
+                    if (!bar.isEmpty() && qwenCompare(seen, bar) >= 0) {
+                        prefs.edit().putString("qwen_pinned", seen).putString("qwen_app_set", seen).apply();
+                        status("Qwen: keeping your pick, " + seen + ".");
+                    }
+                }
+                next.run();
+            });
+        }
+
+        /**
          * Qwen only: make sure the new chat runs the best model the account lists (Qwen4 when offered)
          * before anything is sent. 0.5.9 could read the model but its one menu click didn't switch it
          * (Micah, 9 Dec 14:52: "Qwen is failing to change the model"; the chat showed Qwen3.7-Plus, the
@@ -1051,14 +1129,19 @@ public class MainActivity extends Activity {
                     surveyQwenMenu(job, current, 0, deadline);
                     return;
                 }
-                String pin = state.optString("pin", "");
-                if (!pin.isEmpty() && !pin.equals(pinnedName)) {
-                    prefs.edit().putString("qwen_pinned", pin).apply();
-                }
                 if (state.optBoolean("ok", false)) {
-                    status("Qwen model checked: " + (pin.isEmpty() ? target : pin) + (modelReport.length() > 0 ? " (switched by the app)" : "")
-                            + ". Sending " + job.name + "…");
+                    if (!current.isEmpty()) prefs.edit().putString("qwen_app_set", current).apply();
+                    status("Qwen model checked: " + (current.isEmpty() ? target : current)
+                            + (pinnedName.isEmpty() ? "" : " (your pick)")
+                            + (modelReport.length() > 0 ? ", switched back by the app" : "") + ". Sending " + job.name + "…");
                     submitJob(job);
+                    return;
+                }
+                if (!state.optBoolean("checkable", false) && !pinnedName.isEmpty()) {
+                    // A hand-picked model is set but the page doesn't show which model it's on: don't let a
+                    // cheaper one answer in its place.
+                    holdWithDiagnostics(job, "Couldn't read which model Qwen is on; not sent, so only your pick ("
+                            + pinnedName + ") answers.");
                     return;
                 }
                 if (!state.optBoolean("checkable", false)) {
