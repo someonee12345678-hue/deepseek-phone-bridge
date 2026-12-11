@@ -120,7 +120,7 @@ class WorkerLifecycleTests(unittest.TestCase):
                 self.assertIn("another worker is running (pid 123)", stderr.getvalue())
 
     def test_moved_head_refuses_build_and_exits(self):
-        issue = {"number": 9, "title": bridge.BUILD_TITLE, "body": bridge.BUILD_BODY,
+        issue = {"number": 9, "title": bridge.BUILD_TITLE, "body": bridge.build_body(self.HEAD),
                  "author": {"login": "o"}}
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

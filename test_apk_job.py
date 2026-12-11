@@ -36,7 +36,7 @@ class ApkJobTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             state = {"schema": 1, "jobs": {}}
-            issue = {"number": 9, "body": apk_job.BUILD_BODY, "author": {"login": "owner"}}
+            issue = {"number": 9, "body": apk_job.build_body(HEAD), "author": {"login": "owner"}}
             with patch.object(apk_job, "checkout_head", return_value=HEAD), \
                  patch.object(bridge, "run_gh"), \
                  patch.object(bridge, "report_code_state"), \
@@ -52,6 +52,42 @@ class ApkJobTests(unittest.TestCase):
                 build.assert_called_once()
                 self.assertEqual(state["jobs"]["9"]["status"], "complete")
 
+    def test_old_request_text_is_refused_so_old_workers_never_build(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = {"schema": 1, "jobs": {}}
+            issue = {"number": 9, "body": "PHONE-BRIDGE-BUILD-APK/1", "author": {"login": "owner"}}
+            with patch.object(bridge, "report_code_state") as report, \
+                 patch.object(bridge, "build_apk") as build:
+                bridge.process_apk_issue(issue, "example/queue", "owner", state,
+                                         root / "state.json", root, HEAD)
+            build.assert_not_called()
+            self.assertEqual(report.call_args[0][2], "apk-invalid")
+            self.assertEqual(state["jobs"], {})
+
+    def test_request_for_another_commit_is_left_for_the_right_worker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = {"schema": 1, "jobs": {}}
+            issue = {"number": 9, "body": apk_job.build_body("c" * 40), "author": {"login": "owner"}}
+            with patch.object(apk_job, "checkout_head", return_value=HEAD), \
+                 patch.object(bridge, "report_code_state") as report, \
+                 patch.object(bridge, "build_apk") as build:
+                bridge.process_apk_issue(issue, "example/queue", "owner", state,
+                                         root / "state.json", root, HEAD)
+            build.assert_not_called()
+            self.assertEqual(report.call_args[0][2], "apk-wrong-commit")
+            self.assertIn("cccccccccc", report.call_args[0][3])
+            self.assertEqual(state["jobs"], {})
+
+    def test_build_body_round_trip_and_rejects_short_commits(self):
+        self.assertEqual(apk_job.requested_commit(apk_job.build_body(HEAD)), HEAD)
+        self.assertEqual(apk_job.requested_commit("  " + apk_job.build_body(HEAD) + "\n"), HEAD)
+        self.assertIsNone(apk_job.requested_commit("PHONE-BRIDGE-BUILD-APK/2 commit=abc1234"))
+        self.assertIsNone(apk_job.requested_commit(apk_job.build_body(HEAD) + " extra"))
+        with self.assertRaises(ValueError):
+            apk_job.build_body("abc1234")
+
     def test_checkout_moves_during_build_preparation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -66,7 +102,7 @@ class ApkJobTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             state = {"schema": 1, "jobs": {"9": {"kind": "apk", "status": "running"}}}
-            issue = {"number": 9, "body": apk_job.BUILD_BODY, "author": {"login": "owner"}}
+            issue = {"number": 9, "body": apk_job.build_body(HEAD), "author": {"login": "owner"}}
             with patch.object(bridge, "report_code_state"), patch.object(bridge, "build_apk") as build:
                 bridge.process_apk_issue(issue, "example/queue", "owner", state,
                                          root / "state.json", root, HEAD)
