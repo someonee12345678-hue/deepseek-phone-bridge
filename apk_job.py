@@ -17,6 +17,28 @@ BUILD_BODY_PREFIX = "PHONE-BRIDGE-BUILD-APK/2 commit="
 BUILD_BODY_RE = re.compile(r"PHONE-BRIDGE-BUILD-APK/2 commit=([0-9a-f]{40})")
 BRIDGE_REPO = "someonee12345678-hue/deepseek-phone-bridge"
 APK_PATH = Path("phone-agent/app/build/outputs/apk/debug/app-debug.apk")
+# The software factory (factory.json, .github/workflows/factory.yml) sets this
+# commit status after the tests and the APK build pass in the pinned container.
+# Owner, 11 Dec 2026: "we cannot have failed runs ... any failure running into the
+# system". The phone only builds commits the factory already built green.
+FACTORY_CONTEXT = "Factory"
+
+
+def factory_state(statuses):
+    """Read the factory verdict for one commit from GitHub's combined status.
+
+    Inputs: statuses, the "statuses" list of repos/<repo>/commits/<sha>/status.
+    Outputs: "success", "failure", "error" or "pending"; "missing" when the
+        factory has not reported on this commit yet.
+    Errors: none; anything unexpected reads as "missing".
+    """
+    if not isinstance(statuses, list):
+        return "missing"
+    for status in statuses:
+        if isinstance(status, dict) and status.get("context") == FACTORY_CONTEXT:
+            state = status.get("state")
+            return state if state in ("success", "failure", "error", "pending") else "missing"
+    return "missing"
 
 
 def build_body(commit):

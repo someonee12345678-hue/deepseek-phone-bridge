@@ -24,8 +24,8 @@ from typing import Any
 
 
 from apk_job import (
-    ApkBuildError, BUILD_TITLE, StaleWorkerError, build_apk, build_body,
-    checkout_head, require_current_head, requested_commit, verify_source,
+    ApkBuildError, BRIDGE_REPO, BUILD_TITLE, StaleWorkerError, build_apk, build_body,
+    checkout_head, factory_state, require_current_head, requested_commit, verify_source,
 )
 from job_protocol import (
     CODE_TITLE_PREFIX as GENERIC_CODE_TITLE_PREFIX,
@@ -1207,6 +1207,33 @@ def refuse_stale_build(repo, number, error):
         print(f"Issue #{number}: could not post build refusal: {exc}", file=sys.stderr)
 
 
+FACTORY_WAIT_TEXT = {
+    "pending": "Waiting for the factory: {head} is still being built and tested in the "
+               "pinned container. The phone builds it once that run is green.",
+    "missing": "Waiting for the factory: {head} has no factory result yet. The phone only "
+               "builds commits the factory has already built and tested green.",
+    "failure": "Not building {head}: the factory found a failure on this commit. The "
+               "factory repairs it on a new commit; request that commit instead.",
+    "error": "Not building {head}: the factory run on this commit hit a setup or network "
+             "problem. It retries by itself; this request is checked again on the next poll.",
+}
+
+
+def factory_verdict(approved_head):
+    """Ask GitHub for the factory's verdict on one commit.
+
+    Inputs: approved_head, the full commit the worker is about to build.
+    Outputs: "success", "failure", "error", "pending" or "missing"; "missing" also
+        when GitHub cannot be reached, so an unreachable check never builds.
+    Errors: none raised.
+    """
+    try:
+        raw = run_gh(["api", f"repos/{BRIDGE_REPO}/commits/{approved_head}/status"], timeout=60)
+        return factory_state(json.loads(raw).get("statuses"))
+    except (BridgeError, OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        return "missing"
+
+
 def process_apk_issue(issue, repo, owner, state, state_path, source, approved_head, update_folder=None):
     number = issue.get("number")
     if type(number) is not int or number < 1:
@@ -1237,6 +1264,13 @@ def process_apk_issue(issue, repo, owner, state, state_path, source, approved_he
         return
     try:
         require_current_head(source, approved_head)
+        verdict = factory_verdict(approved_head)
+        if verdict != "success":
+            # Leave the request open: a pending or missing verdict is checked again on
+            # the next poll; a red one is being repaired by the factory on a new commit.
+            report_code_state(repo, number, f"apk-factory-{verdict}", FACTORY_WAIT_TEXT.get(
+                verdict, FACTORY_WAIT_TEXT["missing"]).format(head=approved_head[:10]))
+            return
         report_code_state(repo, number, "apk-start", f"Building APK from locally approved revision {approved_head}.")
         state["jobs"][key] = {"kind": "apk", "status": "running"}
         atomic_json(state_path, state)

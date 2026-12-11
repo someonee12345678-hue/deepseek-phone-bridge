@@ -1,0 +1,92 @@
+# Software factory workflow. Copy to .github/workflows/factory.yml in a repository
+# Factory module pinned to apccs PR #407. Move FACTORY_REF to the merge commit later.
+# It builds the pinned image, runs every factory step inside it, and sets the
+# commit status "Factory" that Codex CI and the phone builder wait for.
+name: Factory
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  statuses: write
+
+concurrency:
+  group: factory-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  FACTORY_REPO: someonee12345678-hue/apccs
+  FACTORY_REF: 8f797b8a1b2768839e415ecf2a18136dde7dc180
+  SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  factory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          path: repo
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.FACTORY_REPO }}
+          ref: ${{ env.FACTORY_REF }}
+          path: factory-tool
+          sparse-checkout: code/apccs2_factory.py
+          sparse-checkout-cone-mode: false
+      - name: Mark the commit as being checked
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh api "repos/${{ github.repository }}/statuses/$SHA"
+          -f state=pending -f context=Factory -f description="Building and testing in the pinned container"
+          -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+      - name: Cache build downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/factory/cache
+          key: factory-${{ hashFiles('repo/factory.json', 'repo/factory/**', 'repo/**/*.gradle') }}
+          restore-keys: factory-
+      - name: Run the factory
+        id: factory
+        run: |
+          set +e
+          python3 -I -B factory-tool/code/apccs2_factory.py check --repo-dir repo \
+            --cache-dir "$RUNNER_TEMP/factory" > verdict.json
+          code=$?
+          cat verdict.json
+          python3 -I -c 'import json,sys; v=json.load(open("verdict.json")); print("result=" + v["result"]); print("summary=" + (v["result"] + " " + v.get("kind","") + " " + v.get("step",""))[:120])' >> "$GITHUB_OUTPUT"
+          {
+            echo "## Factory: $(python3 -I -c 'import json; print(json.load(open("verdict.json"))["result"])')"
+            echo '```'
+            python3 -I -c 'import json; v=json.load(open("verdict.json")); print(v.get("step","")); print(v.get("digest",""))'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $code
+      - name: Keep the verdict and any APK
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: factory-${{ env.SHA }}
+          path: |
+            verdict.json
+            repo/phone-agent/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: ignore
+      - name: Report the result on the commit
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ steps.factory.outputs.result }}
+          SUMMARY: ${{ steps.factory.outputs.summary }}
+        run: |
+          state=failure
+          if [ "$RESULT" = green ]; then state=success; fi
+          if [ -z "$RESULT" ]; then state=error; SUMMARY="the factory did not finish"; fi
+          gh api "repos/${{ github.repository }}/statuses/$SHA" \
+            -f state="$state" -f context=Factory -f description="$SUMMARY" \
+            -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

@@ -1,0 +1,4 @@
+# Factory build outputs
+phone-agent/.gradle/
+phone-agent/build/
+phone-agent/app/build/
