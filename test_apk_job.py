@@ -39,6 +39,7 @@ class ApkJobTests(unittest.TestCase):
             issue = {"number": 9, "body": apk_job.build_body(HEAD), "author": {"login": "owner"}}
             with patch.object(apk_job, "checkout_head", return_value=HEAD), \
                  patch.object(bridge, "run_gh"), \
+                 patch.object(bridge, "factory_verdict", return_value="success"), \
                  patch.object(bridge, "report_code_state"), \
                  patch.object(bridge, "build_apk", return_value="fixture result") as build:
                 for bad, revision in (({**issue, "author": {"login": "stranger"}}, HEAD),
@@ -108,6 +109,38 @@ class ApkJobTests(unittest.TestCase):
                                          root / "state.json", root, HEAD)
                 build.assert_not_called()
             self.assertEqual(state["jobs"]["9"]["status"], "interrupted")
+
+    def test_factory_verdict_reads_only_the_factory_status(self):
+        statuses = [{"context": "PR tests", "state": "success"},
+                    {"context": "Factory", "state": "failure"}]
+        self.assertEqual(apk_job.factory_state(statuses), "failure")
+        self.assertEqual(apk_job.factory_state([{"context": "PR tests", "state": "success"}]), "missing")
+        self.assertEqual(apk_job.factory_state(None), "missing")
+        self.assertEqual(apk_job.factory_state([{"context": "Factory", "state": "odd"}]), "missing")
+        with patch.object(bridge, "run_gh", return_value='{"statuses": [{"context": "Factory", "state": "success"}]}') as gh:
+            self.assertEqual(bridge.factory_verdict(HEAD), "success")
+        self.assertIn(f"repos/{apk_job.BRIDGE_REPO}/commits/{HEAD}/status", gh.call_args[0][0])
+        with patch.object(bridge, "run_gh", side_effect=bridge.BridgeError("offline")):
+            self.assertEqual(bridge.factory_verdict(HEAD), "missing")
+        with patch.object(bridge, "run_gh", return_value="not json"):
+            self.assertEqual(bridge.factory_verdict(HEAD), "missing")
+
+    def test_phone_builds_only_commits_the_factory_built_green(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            issue = {"number": 9, "body": apk_job.build_body(HEAD), "author": {"login": "owner"}}
+            for verdict in ("pending", "missing", "failure", "error"):
+                state = {"schema": 1, "jobs": {}}
+                with patch.object(apk_job, "checkout_head", return_value=HEAD), \
+                     patch.object(bridge, "factory_verdict", return_value=verdict), \
+                     patch.object(bridge, "report_code_state") as report, \
+                     patch.object(bridge, "build_apk") as build:
+                    bridge.process_apk_issue(issue, "example/queue", "owner", state,
+                                             root / "state.json", root, HEAD)
+                build.assert_not_called()
+                self.assertEqual(report.call_args[0][2], f"apk-factory-{verdict}")
+                self.assertIn(HEAD[:10], report.call_args[0][3])
+                self.assertEqual(state["jobs"], {}, "a held request is checked again next poll")
 
 
 if __name__ == "__main__":
