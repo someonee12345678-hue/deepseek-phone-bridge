@@ -2448,7 +2448,15 @@ public class MainActivity extends Activity {
     }
 
     private JSONObject pacingState(String provider) {
-        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        return pacingState(getSharedPreferences(PREFS, MODE_PRIVATE), provider);
+    }
+
+    // The watch service reads the same pacing record, so both use one rule for "can send now".
+    static long pacingWaitMillis(SharedPreferences prefs, String provider, long now) {
+        return Math.max(0, pacingWindow(provider, pacingState(prefs, provider), now).nextAt - now);
+    }
+
+    static JSONObject pacingState(SharedPreferences prefs, String provider) {
         try {
             String saved = prefs.getString("pacing_" + provider, null);
             if (saved != null) return new JSONObject(saved);
@@ -2463,7 +2471,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private ChatPolicy.Window pacingWindow(String provider, JSONObject state, long now) {
+    static ChatPolicy.Window pacingWindow(String provider, JSONObject state, long now) {
         List<Long> sends = new ArrayList<>();
         org.json.JSONArray history = state.optJSONArray("sends");
         for (int i = 0; i < history.length(); i++) sends.add(Math.round(history.optDouble(i) * 1000));
@@ -2482,7 +2490,7 @@ public class MainActivity extends Activity {
                 warning == null ? 0 : warning.optInt("count"), now, ChatPolicy.ZONE);
     }
 
-    private int pacingSetting(JSONObject state, int index) {
+    static int pacingSetting(JSONObject state, int index) {
         return ChatPolicy.setting(index, state.optString(ChatPolicy.SETTINGS[index]));
     }
 

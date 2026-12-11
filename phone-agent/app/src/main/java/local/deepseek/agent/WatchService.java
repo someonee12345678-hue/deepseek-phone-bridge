@@ -140,8 +140,7 @@ public final class WatchService extends Service {
             SharedPreferences prefs = state();
             for (String name : providers.split(",")) {
                 if (!prefs.getBoolean("site_paused_" + name, false)
-                        && ChatPolicy.waitMillis(name, prefs.getLong("last_send_" + name, 0),
-                                System.currentTimeMillis()) == 0
+                        && MainActivity.pacingWaitMillis(prefs, name, System.currentTimeMillis()) == 0
                         && (current == null || current.canAcceptJob(name))) free.add(name);
             }
             scanner.execute(() -> {
