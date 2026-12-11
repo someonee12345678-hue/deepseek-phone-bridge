@@ -32,6 +32,9 @@ jobs:
         with:
           ref: ${{ env.SHA }}
           path: repo
+          # Full history, so checks can compare a change with origin/main (for example
+          # Folder Agent's "Java changes raise versionCode" step).
+          fetch-depth: 0
       - uses: actions/checkout@v4
         with:
           repository: ${{ env.FACTORY_REPO }}

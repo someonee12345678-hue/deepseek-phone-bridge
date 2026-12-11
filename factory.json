@@ -4,6 +4,8 @@
   "env": {"GRADLE_USER_HOME": "/cache/gradle"},
   "steps": [
     {"name": "bridge unit tests", "run": ["python3", "-I", "-B", "-m", "unittest", "discover", "-p", "test_*.py"], "timeout": 900},
+    {"name": "Java changes raise versionCode", "run": ["python3", "-I", "-B", "factory/check_version_bump.py", "."],
+     "success_text": "VERSION OK", "timeout": 60},
     {"name": "phone agent script tests", "run": ["bash", "-c", "for t in phone-agent/test-*.cjs; do node \"$t\" || exit 1; done"], "timeout": 300},
     {"name": "APK build and signature check", "run": ["bash", "factory/build-apk.sh"], "env": {"ANDROID_HOME": "/opt/android-sdk"},
      "network": true, "success_text": "APK READY", "timeout": 2400}
