@@ -17,12 +17,16 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 
-from apk_job import ApkBuildError, BUILD_BODY, BUILD_TITLE, build_apk, verify_source
+from apk_job import (
+    ApkBuildError, BUILD_BODY, BUILD_TITLE, StaleWorkerError, build_apk,
+    checkout_head, require_current_head, verify_source,
+)
 from job_protocol import (
     CODE_TITLE_PREFIX as GENERIC_CODE_TITLE_PREFIX,
     TEXT_TITLE_PREFIX as GENERIC_TEXT_TITLE_PREFIX,
@@ -1196,6 +1200,13 @@ def reask_after_rejected_reply(repo: str, number: int, job: dict, state: dict, s
     return True
 
 
+def refuse_stale_build(repo, number, error):
+    try:
+        report_code_state(repo, number, "apk-stale-worker", str(error))
+    except (BridgeError, OSError, subprocess.SubprocessError) as exc:
+        print(f"Issue #{number}: could not post build refusal: {exc}", file=sys.stderr)
+
+
 def process_apk_issue(issue, repo, owner, state, state_path, source, approved_head, update_folder=None):
     number = issue.get("number")
     if type(number) is not int or number < 1:
@@ -1215,13 +1226,26 @@ def process_apk_issue(issue, repo, owner, state, state_path, source, approved_he
             atomic_json(state_path, state)
         report_code_state(repo, number, "apk-result", prior["result"])
         return
-    report_code_state(repo, number, "apk-start", f"Building APK from locally approved revision {approved_head}.")
-    state["jobs"][key] = {"kind": "apk", "status": "running"}
-    atomic_json(state_path, state)
+    try:
+        require_current_head(source, approved_head)
+        report_code_state(repo, number, "apk-start", f"Building APK from locally approved revision {approved_head}.")
+        state["jobs"][key] = {"kind": "apk", "status": "running"}
+        atomic_json(state_path, state)
+    except StaleWorkerError as exc:
+        refuse_stale_build(repo, number, exc)
+        raise
     try:
         result = build_apk(source, approved_head, number, state_path.parent,
                            Path.home() / "storage/downloads")
         status = "complete"
+    except StaleWorkerError as exc:
+        try:
+            state["jobs"].pop(key)
+            atomic_json(state_path, state)
+        except OSError as cleanup_error:
+            print(f"Issue #{number}: could not clear build state: {cleanup_error}", file=sys.stderr)
+        refuse_stale_build(repo, number, exc)
+        raise
     except (ApkBuildError, OSError) as exc:
         status = "failed"
         detail = str(exc) if isinstance(exc, ApkBuildError) else "Local file operation failed."
@@ -1332,25 +1356,45 @@ def main() -> int:
     if repo_owner.casefold() != args.owner.casefold():
         parser.error("--owner must match the owner portion of --repo")
 
+    leases = ExitStack()
     try:
+        started_at = round(time.time(), 1)
+        args.state.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = args.state.parent / "bridge.lock"
+        lease = leases.enter_context(lock_path.open("a+"))
+        # Also honor the per-state lock used by workers from earlier checkouts.
+        legacy_path = args.state.with_suffix(args.state.suffix + ".lock")
+        for path in dict.fromkeys((lock_path, legacy_path)):
+            lock = lease if path == lock_path else leases.enter_context(path.open("a+"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock.seek(0)
+                try:
+                    pid = json.load(lock)["pid"]
+                except (ValueError, KeyError, TypeError):
+                    pid = "unknown"
+                print(f"{stamp()} another worker is running (pid {pid})", file=sys.stderr)
+                return 3
+        source = Path(__file__).resolve().parent
+        approved_head = verify_source(source) if args.enable_apk_build else checkout_head(source)
+        pid = os.getpid()
+        lease.seek(0)
+        lease.truncate()
+        json.dump({"pid": pid, "started_at": started_at, "approved_head": approved_head}, lease)
+        lease.flush()
+
         identity = verify_private_repo(args.repo, args.owner)
         print(f"Authenticated as {identity}; private repo verified: {args.repo}.")
         print("Chat issues return replies; [DeepSeek-Code], [Qwen-Code] and [Claude-Code] issues apply validated diff data and open draft PRs. No chatbot commands are executed.")
-        source = Path(__file__).resolve().parent
-        approved_head = verify_source(source) if args.enable_apk_build else None
-        args.state.parent.mkdir(parents=True, exist_ok=True)
-        lease = args.state.with_suffix(args.state.suffix + ".lock").open("a")
-        try:
-            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise BridgeError("Another poller is using this state file.") from exc
         state = read_state(args.state)
         diagnostics = DiagnosticsPublisher(args.input)
         failure_streak = 0
         open_numbers: set[int] = set()
-        health = {"pid": os.getpid(), "started_at": round(time.time(), 1),
-                  "commit": (approved_head or "")[:10], "poll_seconds": args.poll,
+        health = {"pid": pid, "started_at": started_at,
+                  "commit": approved_head[:10], "poll_seconds": args.poll,
                   "last_ok_at": 0, "failure_streak": 0, "last_error": ""}
+        next_head_check = time.monotonic() + 60
         print(f"{stamp()} Bridge started; heartbeat goes to {args.input / STATUS_FILE}.")
         while True:
             delay = args.poll
@@ -1363,7 +1407,8 @@ def main() -> int:
                         if issue.get("title") == DIAGNOSTICS_TITLE:
                             continue
                         if (issue.get("title") or "").strip() == BUILD_TITLE:
-                            process_apk_issue(issue, args.repo, args.owner, state, args.state, source, approved_head,
+                            process_apk_issue(issue, args.repo, args.owner, state, args.state, source,
+                                              approved_head if args.enable_apk_build else None,
                                               update_folder=args.input)
                             continue
                         process_issue(issue, args.repo, args.owner, args.input, args.output,
@@ -1382,13 +1427,23 @@ def main() -> int:
             write_status(args.input, health, state, open_numbers)
             if args.once:
                 return 0
-            time.sleep(delay)
+            next_poll = time.monotonic() + delay
+            while next_head_check <= next_poll:
+                time.sleep(max(0, next_head_check - time.monotonic()))
+                require_current_head(source, approved_head)
+                next_head_check = time.monotonic() + 60
+            time.sleep(max(0, next_poll - time.monotonic()))
+    except StaleWorkerError as exc:
+        print(f"Bridge stopped: {exc}", file=sys.stderr)
+        return 4
     except (BridgeError, ApkBuildError, OSError) as exc:
         print(f"Bridge stopped: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         print("Bridge stopped by user.")
         return 130
+    finally:
+        leases.close()
 
 
 if __name__ == "__main__":

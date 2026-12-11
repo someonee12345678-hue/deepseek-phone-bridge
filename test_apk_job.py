@@ -23,7 +23,8 @@ class ApkJobTests(unittest.TestCase):
                     apk.parent.mkdir(parents=True)
                     apk.write_bytes(b"fixture APK")
 
-            with patch.object(apk_job, "run_step", side_effect=step):
+            with patch.object(apk_job, "checkout_head", return_value=HEAD), \
+                 patch.object(apk_job, "run_step", side_effect=step):
                 result = apk_job.build_apk(root, HEAD, 9, root, root)
             self.assertEqual(commands[1][-1], HEAD)
             self.assertEqual(commands[2], ["bash", "phone-agent/build-on-termux.sh"])
@@ -36,7 +37,9 @@ class ApkJobTests(unittest.TestCase):
             root = Path(temporary)
             state = {"schema": 1, "jobs": {}}
             issue = {"number": 9, "body": apk_job.BUILD_BODY, "author": {"login": "owner"}}
-            with patch.object(bridge, "report_code_state"), \
+            with patch.object(apk_job, "checkout_head", return_value=HEAD), \
+                 patch.object(bridge, "run_gh"), \
+                 patch.object(bridge, "report_code_state"), \
                  patch.object(bridge, "build_apk", return_value="fixture result") as build:
                 for bad, revision in (({**issue, "author": {"login": "stranger"}}, HEAD),
                                       ({**issue, "body": "arbitrary"}, HEAD), (issue, None)):
@@ -48,6 +51,16 @@ class ApkJobTests(unittest.TestCase):
                                              root / "state.json", root, HEAD)
                 build.assert_called_once()
                 self.assertEqual(state["jobs"]["9"]["status"], "complete")
+
+    def test_checkout_moves_during_build_preparation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.object(apk_job, "checkout_head", side_effect=[HEAD, "b" * 40]), \
+                 patch.object(apk_job, "run_step") as step:
+                with self.assertRaises(apk_job.StaleWorkerError):
+                    apk_job.build_apk(root, HEAD, 9, root, root)
+            self.assertEqual([call.args[0][0] for call in step.call_args_list], ["git", "git"])
+            self.assertFalse((root / "apk-build-9.log").exists())
 
     def test_interrupted_job_is_held(self):
         with tempfile.TemporaryDirectory() as temporary:
