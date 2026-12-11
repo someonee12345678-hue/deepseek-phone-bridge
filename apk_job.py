@@ -19,6 +19,27 @@ class ApkBuildError(RuntimeError):
     pass
 
 
+class StaleWorkerError(ApkBuildError):
+    pass
+
+
+def checkout_head(source):
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=source, text=True
+        ).strip()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ApkBuildError("The worker must run from a Git checkout of the bridge.") from exc
+
+
+def require_current_head(source, approved_head):
+    head = checkout_head(source)
+    if head != approved_head:
+        raise StaleWorkerError(
+            f"Worker is older than the checkout (running {approved_head}, checkout {head}); restart the worker"
+        )
+
+
 def run_step(args, cwd, log, *, timeout=120, env=None):
     try:
         subprocess.run(args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log,
@@ -34,11 +55,9 @@ def verify_source(source):
         origin = subprocess.check_output(
             ["git", "remote", "get-url", "origin"], cwd=source, text=True
         ).strip()
-        head = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=source, text=True
-        ).strip()
     except (OSError, subprocess.CalledProcessError) as exc:
         raise ApkBuildError("The worker must run from a Git checkout of the bridge.") from exc
+    head = checkout_head(source)
     allowed_origins = {
         f"https://github.com/{BRIDGE_REPO}.git",
         f"https://github.com/{BRIDGE_REPO}",
@@ -55,6 +74,7 @@ def build_apk(source, approved_head, number, state_dir, downloads):
         raise ApkBuildError("Termux cannot see Downloads. Check its storage permission.")
     if type(number) is not int or number < 1 or not re.fullmatch("[0-9a-f]{40}", approved_head):
         raise ApkBuildError("Invalid locally approved build revision or issue number.")
+    require_current_head(source, approved_head)
     state_dir.mkdir(parents=True, exist_ok=True)
     log_path = state_dir / f"apk-build-{number}.log"
     with tempfile.TemporaryDirectory(prefix="phone-bridge-apk-") as temporary:
@@ -66,6 +86,11 @@ def build_apk(source, approved_head, number, state_dir, downloads):
                      work, log)
             run_step(["git", "-c", "core.hooksPath=/dev/null", "checkout", "--detach",
                       approved_head], checkout, log)
+            try:
+                require_current_head(source, approved_head)
+            except StaleWorkerError:
+                log_path.unlink()
+                raise
             env = {**os.environ, "PHONE_BRIDGE_BUILD_JOB": "1"}
             run_step(["bash", "phone-agent/build-on-termux.sh"], checkout, log,
                      timeout=3600, env=env)

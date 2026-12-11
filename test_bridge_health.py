@@ -1,6 +1,9 @@
 """Heartbeat for the Folder Agent's red / amber / green bar (5 Dec 2026)."""
 
+import fcntl
+import io
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -85,7 +88,72 @@ class HeartbeatTests(unittest.TestCase):
             self.assertIn("TLS handshake timeout", written[0]["last_error"])
             self.assertEqual(written[1]["failure_streak"], 0)
             self.assertGreater(written[1]["last_ok_at"], 0)
-            self.assertTrue((folder / bridge.STATUS_FILE).is_file())
+            heartbeat = json.loads((folder / bridge.STATUS_FILE).read_text())
+            lock = json.loads((folder / "bridge.lock").read_text())
+            self.assertEqual(heartbeat["pid"], os.getpid())
+            self.assertGreater(heartbeat["started_at"], 0)
+            self.assertEqual(lock["pid"], heartbeat["pid"])
+            self.assertEqual(lock["started_at"], heartbeat["started_at"])
+            self.assertEqual(lock["approved_head"][:10], heartbeat["commit"])
+
+
+class WorkerLifecycleTests(unittest.TestCase):
+    HEAD = "a" * 40
+    MOVED = "b" * 40
+
+    def argv(self, folder, *options):
+        return ["bridge.py", "--repo", "o/r", "--owner", "o", "--input", str(folder),
+                "--state", str(folder / "state.json"), *options]
+
+    def test_second_instance_exits_before_authenticating(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            with (folder / "bridge.lock").open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                json.dump({"pid": 123}, lock)
+                lock.flush()
+                with patch("sys.argv", self.argv(folder, "--once")), \
+                     patch.object(bridge, "verify_private_repo") as verify, \
+                     patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    self.assertEqual(bridge.main(), 3)
+                verify.assert_not_called()
+                self.assertIn("another worker is running (pid 123)", stderr.getvalue())
+
+    def test_moved_head_refuses_build_and_exits(self):
+        issue = {"number": 9, "title": bridge.BUILD_TITLE, "body": bridge.BUILD_BODY,
+                 "author": {"login": "o"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            with patch("sys.argv", self.argv(folder, "--once", "--enable-apk-build")), \
+                 patch.object(bridge, "verify_source", return_value=self.HEAD), \
+                 patch.object(bridge, "verify_private_repo", return_value="o"), \
+                 patch.object(bridge, "list_issues", return_value=[issue]), \
+                 patch("apk_job.checkout_head", return_value=self.MOVED), \
+                 patch.object(bridge, "build_apk") as build, \
+                 patch.object(bridge, "report_code_state") as report:
+                self.assertEqual(bridge.main(), 4)
+            report.assert_called_once_with(
+                "o/r", 9, "apk-stale-worker",
+                f"Worker is older than the checkout (running {self.HEAD}, checkout {self.MOVED}); restart the worker",
+            )
+            build.assert_not_called()
+            self.assertFalse((folder / "state.json").exists())
+            with (folder / "bridge.lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_backoff_checks_head_after_one_minute(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            with patch("sys.argv", self.argv(folder, "--poll", "120")), \
+                 patch.object(bridge, "checkout_head", return_value=self.HEAD), \
+                 patch.object(bridge, "verify_private_repo", return_value="o"), \
+                 patch.object(bridge, "list_issues", side_effect=bridge.BridgeError("offline")) as poll, \
+                 patch("apk_job.checkout_head", return_value=self.MOVED), \
+                 patch.object(bridge.time, "monotonic", return_value=10), \
+                 patch.object(bridge.time, "sleep") as sleep:
+                self.assertEqual(bridge.main(), 4)
+            sleep.assert_called_once_with(60)
+            poll.assert_called_once()
 
 
 @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "needs a JDK")

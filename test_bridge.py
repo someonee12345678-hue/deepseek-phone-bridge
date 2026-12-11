@@ -327,6 +327,7 @@ class RoutingTests(unittest.TestCase):
             head = "a" * 40
             calls = []
             with patch.object(bridge, "build_apk", return_value="APK built and signature verified."), \
+                 patch("apk_job.checkout_head", return_value=head), \
                  patch.object(bridge, "report_code_state"), \
                  patch.object(bridge, "run_gh", side_effect=lambda args, **kw: calls.append(args) or ""):
                 bridge.process_apk_issue(issue, QUEUE, "owner", state, state_path, root, head)
@@ -347,6 +348,7 @@ class RoutingTests(unittest.TestCase):
                     raise bridge.BridgeError("no network")
                 return ""
             with patch.object(bridge, "build_apk", return_value="APK built and signature verified."), \
+                 patch("apk_job.checkout_head", return_value="b" * 40), \
                  patch.object(bridge, "report_code_state"), \
                  patch.object(bridge, "run_gh", side_effect=fake_gh):
                 bridge.process_apk_issue(issue, QUEUE, "owner", state, state_path, root, "b" * 40)
