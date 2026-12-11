@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +48,9 @@ MAX_FILES_BYTES = 48_000
 MAX_FILES = 32
 POLL_SECONDS_DEFAULT = 20
 POLL_BACKOFF_MAX_SECONDS = 300
-HANDOFF_INTERVAL_SECONDS = 60
+PACING_LIMITS = {"min_gap_minutes": (5, 1, 120), "per_hour": (6, 1, 30), "per_day": (30, 1, 200)}
+HANDOFF_INTERVAL_SECONDS = PACING_LIMITS["min_gap_minutes"][0] * 60
+CHAT_PROVIDERS = ("Claude", "DeepSeek", "Qwen")
 DEEPSEEK_RESUME_AT = 1797484380  # 16 Dec 2026, 21:13 Vancouver, later reading (UTC-8): 17 Dec 05:13 UTC
 # Heartbeat for the Folder Agent's red / amber / green bar (5 Dec 2026). Written into the shared
 # folder after every GitHub check. It is not a .txt file, so the app never takes it as a prompt.
@@ -211,11 +214,109 @@ def waiting_jobs(state: dict[str, Any], open_numbers: set[int]) -> list[dict[str
     return sorted(jobs, key=lambda item: item["issue"])
 
 
+def pacing_zone():
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo("America/Vancouver")
+    except (ImportError, KeyError):
+        return timezone(timedelta(hours=-8))
+
+
+def pacing_settings(values):
+    settings = {}
+    for name, (default, minimum, maximum) in PACING_LIMITS.items():
+        try:
+            value = int(values.get(name, default))
+        except (ValueError, TypeError, OverflowError):
+            value = default
+        settings[name] = max(minimum, min(maximum, value))
+    return settings
+
+
+def pacing_window(provider, sends, settings, warnings, now, zone):
+    local = datetime.fromtimestamp(now, zone)
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    cap = settings["per_day"]
+    for warning in reversed(warnings):
+        days = (local.date() - datetime.fromisoformat(warning["date"]).date()).days
+        if days > 0:
+            cap = min(cap, max(1, warning["count"] * 4 // 5) + days - 1)
+            break
+    sends = sorted(sends)
+    count = sum(t >= midnight.timestamp() for t in sends)
+    hour = [t for t in sends if t > now - 3600]
+    next_at = max(now, DEEPSEEK_RESUME_AT if provider == "DeepSeek" else now)
+    if sends:
+        next_at = max(next_at, sends[-1] + settings["min_gap_minutes"] * 60)
+    if len(hour) >= settings["per_hour"]:
+        next_at = max(next_at, hour[-settings["per_hour"]] + 3600)
+    if count >= cap:
+        next_at = max(next_at, (midnight + timedelta(days=1)).timestamp())
+    return count, cap, next_at
+
+
+def chat_pacing(folder, state, provider, now):
+    zone = pacing_zone()
+    path = folder / f"chat-pacing-{provider.lower()}.json"
+    try:
+        phone = json.loads(path.read_text(encoding="utf-8"))
+        if phone.get("schema") != 1:
+            raise ValueError("unsupported pacing state")
+    except FileNotFoundError:
+        phone = None
+    except (OSError, ValueError, AttributeError) as exc:
+        raise BridgeError(f"Could not read {provider} pacing state") from exc
+
+    snapshot = phone or {}
+    settings = pacing_settings(snapshot)
+    try:
+        warnings = snapshot.get("warnings", [])[-30:]
+        earlier = snapshot.get("earlier_warning")
+        if earlier is not None:
+            warnings = [earlier, *warnings]
+        warning = snapshot.get("paused", "")
+        phone_sends = snapshot.get("sends", [])
+        if not isinstance(warning, str) or not isinstance(phone_sends, list):
+            raise ValueError("invalid pacing fields")
+        for record in warnings:
+            datetime.fromisoformat(record["date"])
+            if type(record["count"]) is not int or record["count"] < 0:
+                raise ValueError("invalid warning count")
+        if any(type(send) not in (int, float) or not 0 <= send <= 253402300799 for send in phone_sends):
+            raise ValueError("invalid send time")
+    except (TypeError, ValueError, KeyError) as exc:
+        raise BridgeError(f"Could not read {provider} pacing state") from exc
+    # Phone sends and bridge releases can refer to the same job. Apply both
+    # windows independently instead of counting that job twice.
+    handoffs = state.get("handoff_history", {}).get(provider)
+    if handoffs is None:
+        last = state.get("last_handoff_at", {}).get(provider)
+        handoffs = [] if last is None else [last]
+    count, cap, next_at = pacing_window(provider, handoffs, settings, warnings, now, zone)
+    if phone is not None:
+        count, cap, phone_next = pacing_window(provider, phone_sends, settings, warnings, now, zone)
+        next_at = max(next_at, phone_next)
+    clock = datetime.fromtimestamp(next_at, zone).strftime("%H:%M")
+    text = f"{provider} {count}/{cap} today"
+    if warning:
+        text += f" · paused: {warning}"
+    elif next_at > now:
+        text += f" · next {clock}"
+    return {"count": count, "cap": cap, "next_at": next_at if not warning else None,
+            "paused": warning, "text": text}, handoffs, clock
+
+
 def write_status(folder: Path, health: dict[str, Any], state: dict[str, Any],
                  open_numbers: set[int], now: float | None = None) -> None:
     """Write the heartbeat the phone app reads. Never raises: a full or missing folder must not stop the bridge."""
     data = {"schema": 1, **health, "updated_at": round(time.time() if now is None else now, 1),
             "jobs": waiting_jobs(state, open_numbers)}
+    data["pacing"] = {}
+    for provider in CHAT_PROVIDERS:
+        try:
+            data["pacing"][provider] = chat_pacing(folder, state, provider, data["updated_at"])[0]
+        except BridgeError as exc:
+            data["pacing"][provider] = {"text": str(exc)}
     try:
         atomic_json(folder / STATUS_FILE, data)
     except OSError as exc:
@@ -339,6 +440,18 @@ def report_code_state(repo: str, number: int, stage: str, message: str) -> None:
     marker = f"<!-- phone-bridge:{number}:{stage}:{digest} -->"
     if not existing_result_marker(repo, number, marker):
         run_gh(["issue", "comment", str(number), "--repo", repo, "--body", f"{message}\n\n{marker}"])
+
+
+def report_pacing_wait(repo, number, provider, state, state_path, clock):
+    job = state["jobs"].setdefault(str(number), {})
+    if job.get("pacing_notified"):
+        return
+    marker = f"<!-- phone-bridge:{number}:pacing-wait -->"
+    if not existing_result_marker(repo, number, marker):
+        message = f"Waiting: {provider} pacing, next send after {clock}."
+        run_gh(["issue", "comment", str(number), "--repo", repo, "--body", f"{message}\n\n{marker}"])
+    job["pacing_notified"] = True
+    atomic_json(state_path, state)
 
 
 def make_input_name(issue_number: int) -> str:
@@ -883,7 +996,7 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
                 route = {"target": target, "paths": paths, "ready": ready, "request": prompt,
                          "checkout": str(code_repo.resolve()), "head": head,
                          "context": file_context(code_repo, head, paths)}
-                state["jobs"][key] = {"route": route}
+                state["jobs"][key] = {**current, "route": route}
                 atomic_json(state_path, state)
             report_code_state(repo, number, "picked-up", f"Picked up for {target}.")
             prompt += "\n\nTarget repository: " + target + "\nFILES from the pinned checkout (JSON):\n" + route["context"]
@@ -920,11 +1033,14 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
         now = time.time()
         if provider == "DeepSeek" and now < DEEPSEEK_RESUME_AT:
             return
-        handoffs = state.setdefault("last_handoff_at", {})
-        if now < handoffs.get(provider, -HANDOFF_INTERVAL_SECONDS) + HANDOFF_INTERVAL_SECONDS:
+        pacing, handoffs, clock = chat_pacing(input_dir, state, provider, now)
+        if pacing["paused"]:
+            return
+        if pacing["next_at"] > now:
+            report_pacing_wait(repo, number, provider, state, state_path, clock)
             return
         # Persist the reservation before making the file visible to the phone.
-        handoffs[provider] = now
+        state.setdefault("handoff_history", {})[provider] = [t for t in handoffs if t > now - 172800] + [now]
         atomic_json(state_path, state)
         input_dir.mkdir(parents=True, exist_ok=True)
         fd, temp_name = tempfile.mkstemp(prefix=input_name + ".", dir=input_dir)
@@ -951,7 +1067,7 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
         **({"publish_result": current["publish_result"]}
            if current.get("output") == response_path.name and "publish_result" in current else {}),
         **({"route": route} if routed else {}),
-        **({key_name: current[key_name] for key_name in ("reasks", "reask_note") if key_name in current}),
+        **({key_name: current[key_name] for key_name in ("reasks", "reask_note", "pacing_notified") if key_name in current}),
     }
     atomic_json(state_path, state)
     sent_path = output_dir / response_path.name.replace(".response.txt", ".sent")
