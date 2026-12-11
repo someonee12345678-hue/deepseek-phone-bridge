@@ -787,6 +787,8 @@ public class MainActivity extends Activity {
         boolean qwenModelChecked;
         String qwenReopenTarget = "";
         String qwenObserved = "";
+        String qwenPinStatus = "not checked yet";
+        JSONObject qwenGuardState = new JSONObject();
         String qwenModeObserved = "";
         JSONObject qwenPageState = new JSONObject();
         JSONObject qwenModelMenu = new JSONObject();
@@ -988,7 +990,10 @@ public class MainActivity extends Activity {
                         handler.postDelayed(() -> startInFreshChat(fresh), FRESH_CHAT_SETTLE_MS);
                         return;
                     }
-                    if (pageReady && PROVIDER_QWEN.equals(provider)) checkIdleQwen();
+                    if (pageReady && PROVIDER_QWEN.equals(provider)) {
+                        web.evaluateJavascript(QwenPin.guardScript(), null);
+                        checkIdleQwen();
+                    }
                     if (!busy) status(provider + " page loaded. Sign in here if needed.");
                     if (resumeAfterPageLoad) {
                         resumeAfterPageLoad = false;
@@ -1293,6 +1298,56 @@ public class MainActivity extends Activity {
 
         void verifySubmission(WatchService.Job job, long deadline) {
             if (active != job || !busy) return;
+            if (!PROVIDER_QWEN.equals(provider) || web == null) {
+                checkSubmission(job, deadline, true);
+                return;
+            }
+            web.evaluateJavascript(QwenPin.STATE_SCRIPT, value -> {
+                if (active != job || !busy) return;
+                JSONObject guard = qwenState(value);
+                qwenGuardState = guard;
+                SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+                JSONObject limited = guard.optJSONObject("limited");
+                JSONObject blocked = guard.optJSONObject("blocked");
+                JSONObject last = guard.optJSONObject("lastSent");
+                if (limited != null) {
+                    qwenPinStatus = "stopped: Qwen reported " + limited.optString("reason");
+                    writeQwenDiagnostics(prefs);
+                    pauseForSiteWarning(job, "Qwen: " + limited.optString("reason"));
+                    return;
+                }
+                if (blocked != null) {
+                    // The guard stopped the request before it left the phone, so it can be retried.
+                    sendAttempted = false;
+                    qwenPinStatus = "held: " + blocked.optString("reason");
+                    qwenEvent(prefs, "Held a Qwen request: " + blocked.optString("reason"));
+                    writeQwenDiagnostics(prefs);
+                    holdWithDiagnostics(job, "Held before it left the phone: " + blocked.optString("reason")
+                            + ". Only " + QwenPin.REQUIRED + " answers Qwen jobs.");
+                    return;
+                }
+                String action = last == null ? "" : last.optString("action");
+                boolean confirmed = "ok".equals(action) || "set".equals(action);
+                if (confirmed) {
+                    qwenPinStatus = QwenPin.REQUIRED + " confirmed on the last request at " + last.optString("t")
+                            + ("set".equals(action) ? " (Qwen had " + String.join(",", jsonStrings(last.optJSONArray("sent")))
+                            + "; the app set it)" : "");
+                    if ("set".equals(action)) qwenEvent(prefs, "Request set from "
+                            + String.join(",", jsonStrings(last.optJSONArray("sent"))) + " to " + QwenPin.REQUIRED);
+                    writeQwenDiagnostics(prefs);
+                }
+                checkSubmission(job, deadline, confirmed);
+            });
+        }
+
+        java.util.List<String> jsonStrings(JSONArray array) {
+            java.util.List<String> out = new java.util.ArrayList<>();
+            if (array != null) for (int i = 0; i < array.length() && i < 4; i++) out.add(array.optString(i));
+            return out;
+        }
+
+        void checkSubmission(WatchService.Job job, long deadline, boolean pinConfirmed) {
+            if (active != job || !busy) return;
             String script = "(() => {" + ChatPolicy.WARNING_CHECK + "const v=e=>!!(e&&e.getClientRects().length);" +
                 "const pe=[...document.querySelectorAll('textarea.message-input-textarea')].filter(v);" +
                 "const e=(pe.length?pe:[...document.querySelectorAll('textarea,[contenteditable=true]')].filter(v)).slice(-1)[0];" +
@@ -1310,6 +1365,19 @@ public class MainActivity extends Activity {
                     cleared = state.optBoolean("cleared", false);
                     count = state.optInt("count", userMessagesBeforeSend);
                 } catch (Exception ignored) {}
+                if ((cleared || count > userMessagesBeforeSend) && !pinConfirmed) {
+                    if (System.currentTimeMillis() < deadline) {
+                        handler.postDelayed(() -> verifySubmission(job, deadline), SUBMIT_VERIFY_POLL_MS);
+                        return;
+                    }
+                    SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+                    qwenPinStatus = "unconfirmed: Qwen sent a request the guard didn't see";
+                    qwenEvent(prefs, "Qwen sent a request the " + QwenPin.REQUIRED + " guard didn't see; reply not used");
+                    writeQwenDiagnostics(prefs);
+                    stopJob(job, "Qwen sent this request without the " + QwenPin.REQUIRED
+                            + " guard seeing which model it used, so the reply isn't used.");
+                    return;
+                }
                 if (cleared || count > userMessagesBeforeSend) {
                     try {
                         String base = job.name.replaceFirst("(?i)\\.txt$", "");
@@ -1461,6 +1529,9 @@ public class MainActivity extends Activity {
                 data.put("app_version", getPackageManager().getPackageInfo(getPackageName(), 0).versionName);
                 data.put("provider", PROVIDER_QWEN);
                 data.put("model_pick", qwenModelPick(prefs));
+                data.put("pin", QwenPin.REQUIRED);
+                data.put("pin_status", qwenPinStatus);
+                data.put("guard", qwenGuardState);
                 data.put("mode_pick", qwenModePick(prefs));
                 data.put("model_label", qwenPageState.optString("current"));
                 data.put("mode_label", qwenPageState.optString("mode"));
@@ -1491,10 +1562,8 @@ public class MainActivity extends Activity {
         }
 
         String qwenModelPick(SharedPreferences prefs) {
-            String pick = prefs.getString("qwen_pinned", "");
-            return pick.length() <= 40 && pick.matches("(?i)qwen[ -]?\\d+(?:\\.\\d+)?"
-                    + "(?:[ .-](?:max|plus|turbo|flash|lite|mini|coder|small|tiny|thinking|instruct|preview|a\\d+b|\\d+b))*")
-                    ? pick : "";
+            // Owner, 11 Dec 2026: Qwen stays on Qwen4. A saved or observed pick can't replace the pin.
+            return QwenPin.effectivePick(prefs.getString("qwen_pinned", ""));
         }
 
         void observeQwenModel(SharedPreferences prefs, String current, JSONObject state) {
@@ -1857,53 +1926,41 @@ public class MainActivity extends Activity {
                     surveyQwenMenu(job, current, 0);
                     return;
                 }
-                if (state.optBoolean("ok", false)) {
-                    if (!state.optString("observed").isEmpty()) qwenObserved = state.optString("observed");
-                    status("Qwen model checked: " + (current.isEmpty() ? target : current)
-                            + (pinnedName.isEmpty() ? "" : " (your pick)")
-                            + (modelReport.length() > 0 ? ", switched back by the app" : "") + ". Sending " + job.name + "…");
+                if (!state.optString("observed").isEmpty() && state.optBoolean("ok", false)) {
+                    qwenObserved = state.optString("observed");
+                }
+                // Qwen opens chats on its own default model, and clicking its menu back (0.5.9 to 0.7.2)
+                // kept failing. The page guard sets the chat request itself to the pinned model, holds the
+                // job when it can't, and stops at a Qwen limit (QwenPin, AGENTS.md rules 3 and 6).
+                String pinId = QwenPin.isPinned(target) ? state.optString("targetId", "") : "";
+                if (!state.optBoolean("ok", false)) {
+                    qwenRestoreResult(prefs, "model", QwenPin.REQUIRED, "Qwen shows "
+                            + (current.isEmpty() ? "an unreadable model" : current)
+                            + "; the request is set to " + QwenPin.REQUIRED + " before it leaves");
+                }
+                sendThroughPinGuard(job, pinId, current);
+            });
+        }
+
+        /** Install the page guard, hand it the pinned model's id, then send. */
+        void sendThroughPinGuard(WatchService.Job job, String pinId, String shown) {
+            web.evaluateJavascript(QwenPin.guardScript(), installed -> {
+                if (active != job || !busy || web == null) return;
+                web.evaluateJavascript(QwenPin.pinScript(pinId), set -> {
+                    if (active != job || !busy || web == null) return;
+                    if (!"set".equals(parseString(set))) {
+                        holdWithDiagnostics(job, "The " + QwenPin.REQUIRED + " guard didn't start on Qwen's page; "
+                                + "not sent, so no other model answers.");
+                        return;
+                    }
+                    status("Sending " + job.name + " on " + QwenPin.REQUIRED
+                            + (shown.isEmpty() || QwenPin.isPinned(shown) ? "" : " (Qwen showed " + shown + "; the app sets the request)")
+                            + "…");
                     surveyQwenMode(job, () -> {
                         qwenModelChecked = true;
                         submitJob(job);
                     });
-                    return;
-                }
-                if (!state.optBoolean("checkable", false) && !pinnedName.isEmpty()) {
-                    // A hand-picked model is set but the page doesn't show which model it's on: don't let a
-                    // cheaper one answer in its place.
-                    holdWithDiagnostics(job, "Couldn't read which model Qwen is on; not sent, so only your pick ("
-                            + pinnedName + ") answers.");
-                    return;
-                }
-                if (!state.optBoolean("checkable", false)) {
-                    // No model list or no model name on screen: nothing to compare, so don't block the job.
-                    status("Couldn't read Qwen's model name; sending " + job.name + " anyway.");
-                    surveyQwenMode(job, () -> submitJob(job));
-                    return;
-                }
-                if (modelTries < 3) {
-                    int style = pinnedName.isEmpty() ? modelTries : reserveQwenRestore(prefs, "model");
-                    if (style >= 0) {
-                        modelTries++;
-                        if (!pinnedName.isEmpty()) qwenRestoreResult(prefs, "model", pinnedName, "attempt started before sending");
-                        switchModelOnce(job, current, target, style);
-                        return;
-                    }
-                }
-                String targetId = state.optString("targetId", "");
-                if (!modelReloaded && !targetId.isEmpty()
-                        && (pinnedName.isEmpty() || modelTries == 3)) {
-                    modelReloaded = true;
-                    if (!pinnedName.isEmpty()) qwenRestoreResult(prefs, "model", pinnedName, "reopening before sending");
-                    reopenWithModel(job, state.optString("currentId", ""), targetId, target);
-                    return;
-                }
-                if (!pinnedName.isEmpty() && (modelTries > 0 || modelReloaded)) {
-                    qwenRestoreResult(prefs, "model", pinnedName, "still different before sending");
-                }
-                holdForRetry(job, "Qwen shows " + current + ", not " + target + "; not sent, so a weaker model "
-                        + "never answers." + (toast.isEmpty() ? "" : " Qwen says: " + toast)
-                        + " Tried: " + modelReport + ".");
+                });
             });
         }
 
