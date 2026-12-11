@@ -10,9 +10,36 @@ import tempfile
 
 
 BUILD_TITLE = "[Build-APK]"
-BUILD_BODY = "PHONE-BRIDGE-BUILD-APK/1"
+# Version 2 names the exact commit to build. Workers from before 11 Dec 2026 accept
+# only the bare version 1 text, so they refuse a version 2 request and can never
+# build an old app again.
+BUILD_BODY_PREFIX = "PHONE-BRIDGE-BUILD-APK/2 commit="
+BUILD_BODY_RE = re.compile(r"PHONE-BRIDGE-BUILD-APK/2 commit=([0-9a-f]{40})")
 BRIDGE_REPO = "someonee12345678-hue/deepseek-phone-bridge"
 APK_PATH = Path("phone-agent/app/build/outputs/apk/debug/app-debug.apk")
+
+
+def build_body(commit):
+    """Text of a build request for one exact commit.
+
+    Inputs: commit, the full 40-character commit to build.
+    Outputs: the issue body the worker accepts.
+    Errors: ValueError when commit is not a full lower-case commit id.
+    """
+    if not re.fullmatch(r"[0-9a-f]{40}", commit or ""):
+        raise ValueError("a build request needs the full 40-character commit")
+    return BUILD_BODY_PREFIX + commit
+
+
+def requested_commit(body):
+    """The commit a build request asks for, or None when the text is not a version 2 request.
+
+    Inputs: body, the issue body.
+    Outputs: the 40-character commit, or None.
+    Errors: none.
+    """
+    match = BUILD_BODY_RE.fullmatch((body or "").strip())
+    return match[1] if match else None
 
 
 class ApkBuildError(RuntimeError):

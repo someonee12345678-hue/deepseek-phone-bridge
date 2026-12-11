@@ -323,7 +323,7 @@ class RoutingTests(unittest.TestCase):
             root = Path(directory)
             state_path = root / "state.json"
             state = {"schema": 1, "jobs": {}}
-            issue = {"number": 903, "author": {"login": "owner"}, "body": bridge.BUILD_BODY}
+            issue = {"number": 903, "author": {"login": "owner"}, "body": bridge.build_body("a" * 40)}
             head = "a" * 40
             calls = []
             with patch.object(bridge, "build_apk", return_value="APK built and signature verified."), \
@@ -341,7 +341,7 @@ class RoutingTests(unittest.TestCase):
             root = Path(directory)
             state_path = root / "state.json"
             state = {"schema": 1, "jobs": {}}
-            issue = {"number": 904, "author": {"login": "owner"}, "body": bridge.BUILD_BODY}
+            issue = {"number": 904, "author": {"login": "owner"}, "body": bridge.build_body("b" * 40)}
 
             def fake_gh(args, **kw):
                 if args[:2] == ["release", "create"]:

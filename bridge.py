@@ -24,8 +24,8 @@ from typing import Any
 
 
 from apk_job import (
-    ApkBuildError, BUILD_BODY, BUILD_TITLE, StaleWorkerError, build_apk,
-    checkout_head, require_current_head, verify_source,
+    ApkBuildError, BUILD_TITLE, StaleWorkerError, build_apk, build_body,
+    checkout_head, require_current_head, requested_commit, verify_source,
 )
 from job_protocol import (
     CODE_TITLE_PREFIX as GENERIC_CODE_TITLE_PREFIX,
@@ -1213,10 +1213,19 @@ def process_apk_issue(issue, repo, owner, state, state_path, source, approved_he
         return
     if (issue.get("author") or {}).get("login", "").casefold() != owner.casefold():
         return
-    if (issue.get("body") or "").strip() != BUILD_BODY:
-        report_code_state(repo, number, "apk-invalid", "Build request refused: unexpected body.")
+    requested = requested_commit(issue.get("body"))
+    if requested is None:
+        report_code_state(repo, number, "apk-invalid",
+                          "Build request refused: unexpected body. Expected "
+                          "PHONE-BRIDGE-BUILD-APK/2 commit=<full commit>.")
         return
     if approved_head is None:
+        return
+    if requested != approved_head:
+        # Another worker may be the right one, so only say why this one won't build.
+        report_code_state(repo, number, "apk-wrong-commit",
+                          f"Build request not taken by this worker: it asks for {requested[:10]}, "
+                          f"but this worker runs {approved_head[:10]}.")
         return
     key = str(number)
     prior = state["jobs"].get(key, {})
