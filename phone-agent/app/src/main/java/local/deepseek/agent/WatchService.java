@@ -139,9 +139,14 @@ public final class WatchService extends Service {
             List<String> free = new ArrayList<>();
             SharedPreferences prefs = state();
             for (String name : providers.split(",")) {
-                if (!prefs.getBoolean("site_paused_" + name, false)
-                        && MainActivity.pacingWaitMillis(prefs, name, System.currentTimeMillis()) == 0
-                        && (current == null || current.canAcceptJob(name))) free.add(name);
+                try {
+                    if (!prefs.getBoolean("site_paused_" + name, false)
+                            && MainActivity.pacingWaitMillis(prefs, name, System.currentTimeMillis()) == 0
+                            && (current == null || current.canAcceptJob(name))) free.add(name);
+                } catch (RuntimeException badState) {
+                    MainActivity.recordEvent(prefs, "Scan skipped " + name + " (pause/pacing "
+                            + badState.getClass().getSimpleName() + ")");
+                }
             }
             scanner.execute(() -> {
                 Job candidate = null;
