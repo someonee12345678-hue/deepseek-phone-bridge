@@ -549,9 +549,66 @@ def redact_diagnostics(value: Any) -> Any:
     return value
 
 
+def crash_frames(stack):
+    frames = []
+    for line in stack[:8000].splitlines():
+        line = line.strip()
+        cause = re.match(r"(Caused by: |Suppressed: )[\w.$]+", line)
+        if cause:
+            frames.append(cause.group())
+        elif re.fullmatch(r"at [\w.$<>/-]+\((?:[\w.$-]+(?::\d+)?|Native Method|Unknown Source)\)"
+                          r"|\.\.\. \d+ more", line):
+            frames.append(line)
+    return frames
+
+
+def public_crash_report(value):
+    """Allow only typed metadata and stack frames. Messages may quote a whole job."""
+    result = {}
+    crash = value.get("crash")
+    if isinstance(crash, dict):
+        public = {}
+        for key, pattern in (
+            ("versionName", r"\d+\.\d+\.\d+"),
+            ("time", r"[0-9T:.\-]+Z"),
+            ("thread", r"main|Thread-\d+|pool-\d+-thread-\d+|exit-history"),
+            ("exception", r"[\w.$]+"),
+        ):
+            field = crash.get(key)
+            if isinstance(field, str) and re.fullmatch(pattern, field[:200]) and len(field) <= 200:
+                public[key] = field
+        if type(crash.get("versionCode")) is int:
+            public["versionCode"] = crash["versionCode"]
+        if isinstance(crash.get("stack"), str):
+            public["stack"] = crash_frames(crash["stack"])
+        result["crash"] = public
+    exits = value.get("exits")
+    if isinstance(exits, list):
+        result["exits"] = [
+            {key: item[key] for key in ("reason", "timestamp", "importance")
+             if key == "reason" or type(item.get(key)) is int}
+            for item in exits[:20] if isinstance(item, dict)
+            and item.get("reason") in ("ANR", "LOW_MEMORY", "CRASH", "CRASH_NATIVE")
+        ]
+        for item in exits[:20]:
+            if (isinstance(item, dict) and item.get("reason") == "ANR"
+                    and isinstance(item.get("trace"), str)):
+                result["anr_frames"] = crash_frames(item["trace"])
+                break
+    return result
+
+
 class DiagnosticsPublisher:
+    filename = DIAGNOSTICS_FILE
+    marker = DIAGNOSTICS_MARKER
+    issue_number = None
+
+    @staticmethod
+    def filter_report(value):
+        return value
+
     def __init__(self, folder: Path, api=None, issues=None, clock=time.monotonic):
-        self.path = folder / DIAGNOSTICS_FILE
+        self.path = folder / self.filename
         self.api = api if api is not None else lambda args: gh_json(args, timeout=20)
         self.issues = issues if issues is not None else lambda repo: list_issues(repo, timeout=20)
         self.clock = clock
@@ -564,6 +621,8 @@ class DiagnosticsPublisher:
             return
         self.next_check = now + DIAGNOSTICS_INTERVAL
         try:
+            if self.path.is_symlink():
+                return
             raw = self.path.read_bytes()
             digest = hashlib.sha256(raw).hexdigest()
             if digest == self.last_digest:
@@ -571,7 +630,7 @@ class DiagnosticsPublisher:
             value = json.loads(raw)
             if not isinstance(value, dict):
                 return
-            data = redact_diagnostics(value)
+            data = redact_diagnostics(self.filter_report(value))
             pretty = json.dumps(data, indent=2, ensure_ascii=True, allow_nan=False)
         except (ValueError, OSError, RecursionError):
             return
@@ -582,20 +641,24 @@ class DiagnosticsPublisher:
             menu_items = menu.get("items") if isinstance(menu, dict) else None
             if menu_items:
                 pretty = json.dumps(data, ensure_ascii=True, separators=(",", ":"))
-            for entries in (data.get("header"), data.get("events"), menu_items):
+            stack = data["crash"].get("stack") if isinstance(data.get("crash"), dict) else None
+            for entries in (data.get("header"), data.get("events"), menu_items,
+                            data.get("anr_frames"), stack, data.get("exits")):
                 while isinstance(entries, list) and entries and len(pretty) > 6000:
                     entries.pop()
                     pretty = json.dumps(data, ensure_ascii=True, separators=(",", ":"))
             if len(pretty) > 6000:
                 pretty = json.dumps({"truncated": True}, indent=2)
-        marker = f"{DIAGNOSTICS_MARKER}{digest} -->"
+        marker = f"{self.marker}{digest} -->"
         fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", pretty)), default=0))
         body = f"{marker}\n{fence}json\n{pretty}\n{fence}"
         repo = f"repos/{DIAGNOSTICS_REPO}"
         try:
-            issues = self.issues(DIAGNOSTICS_REPO) if open_issues is None else open_issues
-            number = next((issue["number"] for issue in issues
-                           if issue.get("title") == DIAGNOSTICS_TITLE), None)
+            number = self.issue_number
+            if number is None:
+                issues = self.issues(DIAGNOSTICS_REPO) if open_issues is None else open_issues
+                number = next((issue["number"] for issue in issues
+                               if issue.get("title") == DIAGNOSTICS_TITLE), None)
             if number is None:
                 number = self.api(["api", "-X", "POST", f"{repo}/issues",
                                    "-f", f"title={DIAGNOSTICS_TITLE}"])["number"]
@@ -603,7 +666,7 @@ class DiagnosticsPublisher:
             pages = self.api(["api", "--paginate", "--slurp", "-X", "GET",
                               endpoint, "-F", "per_page=100"])
             comment = next((item for page in pages for item in page
-                            if (item.get("body") or "").startswith(DIAGNOSTICS_MARKER)), None)
+                            if (item.get("body") or "").startswith(self.marker)), None)
             if comment is None:
                 self.api(["api", "-X", "POST", endpoint, "-f", f"body={body}"])
             elif not comment["body"].startswith(marker + "\n"):
@@ -612,6 +675,13 @@ class DiagnosticsPublisher:
             self.last_digest = digest
         except (BridgeError, OSError, subprocess.SubprocessError, KeyError, TypeError) as exc:
             print(f"{stamp()} Diagnostics publish warning: {public_error(exc)}", file=sys.stderr)
+
+
+class CrashPublisher(DiagnosticsPublisher):
+    filename = "folder-agent-crash.json"
+    marker = "<!-- folder-agent-crash:"
+    issue_number = 116
+    filter_report = staticmethod(public_crash_report)
 
 
 def existing_result_marker(repo: str, issue_number: int, marker: str) -> bool:
@@ -1432,6 +1502,7 @@ def main() -> int:
         print("Chat issues return replies; [DeepSeek-Code], [Qwen-Code] and [Claude-Code] issues apply validated diff data and open draft PRs. No chatbot commands are executed.")
         state = read_state(args.state)
         diagnostics = DiagnosticsPublisher(args.input)
+        crashes = CrashPublisher(args.input)
         failure_streak = 0
         open_numbers: set[int] = set()
         health = {"pid": pid, "started_at": started_at,
@@ -1444,6 +1515,7 @@ def main() -> int:
             try:
                 issues = list_issues(args.repo)
                 open_numbers = {i["number"] for i in issues if isinstance(i.get("number"), int)}
+                crashes.tick()
                 diagnostics.tick(issues if args.repo.casefold() == DIAGNOSTICS_REPO else None)
                 for issue in sorted(issues, key=lambda x: x.get("number", 0)):
                     try:

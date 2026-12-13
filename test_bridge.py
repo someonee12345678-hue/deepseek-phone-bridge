@@ -47,6 +47,32 @@ class FakeDiagnosticsGitHub:
 
 
 class DiagnosticsPublisherTests(unittest.TestCase):
+    def test_crash_marker_change_cap_and_private_text(self):
+        path = self.folder / "folder-agent-crash.json"
+        publisher = bridge.CrashPublisher(self.folder, self.github.api, clock=lambda: self.now)
+        frame = "at local.deepseek.agent.MainActivity.send(MainActivity.java:42)"
+        crash = {"exception": "java.lang.IllegalArgumentException", "thread": "main",
+                 "message": "private prompt", "stack": "Error: private prompt\n"
+                 "Caused by: java.lang.Error: private file\n" + (frame + "\n") * 150}
+        path.write_text(json.dumps({"crash": crash, "prompt": "private prompt",
+                                    "exits": [{"reason": "ANR", "trace": "private file"}]}))
+        publisher.tick()
+        body = self.github.comments[0]["body"]
+        self.assertRegex(body, r"^<!-- folder-agent-crash:[a-f0-9]{64} -->")
+        self.assertLessEqual(len(body.split("```json\n")[1].split("\n```")[0]), 6000)
+        self.assertIn(frame, body)
+        self.assertIn("Caused by: java.lang.Error", body)
+        self.assertNotIn("private", body)
+        self.assertTrue(self.github.writes[0][1].endswith("/issues/116/comments"))
+        self.now += 600
+        publisher.tick()
+        bridge.CrashPublisher(self.folder, self.github.api).tick()
+        path.write_text(json.dumps({"exits": [{"reason": "LOW_MEMORY"}]}))
+        self.now += 600
+        publisher.tick()
+        self.assertEqual([method for method, _ in self.github.writes], ["POST", "PATCH"])
+        self.assertIn("LOW_MEMORY", self.github.comments[0]["body"])
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

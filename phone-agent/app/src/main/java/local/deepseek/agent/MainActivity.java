@@ -1512,12 +1512,7 @@ public class MainActivity extends Activity {
         };
 
         void qwenEvent(SharedPreferences prefs, String event) {
-            String[] old = prefs.getString("qwen_events", "").split("\n");
-            StringBuilder log = new StringBuilder(java.time.Instant.now().toString()).append(" ").append(event);
-            for (int i = 0; i < Math.min(9, old.length) && !old[i].isEmpty(); i++) {
-                log.append('\n').append(old[i]);
-            }
-            prefs.edit().putString("qwen_events", log.toString()).apply();
+            recordEvent(prefs, event);
             writeQwenDiagnostics(prefs);
         }
 
@@ -2219,9 +2214,11 @@ public class MainActivity extends Activity {
                     warnings.put(record);
                     if (warnings.length() > 30) {
                         // Preserve the learning inputs if today's warnings fill the history.
-                        JSONObject evicted = (JSONObject) warnings.remove(0);
-                        state.put("earlier_warning", new JSONObject().put("date", evicted.getString("date"))
-                                .put("count", evicted.getInt("count")));
+                        JSONObject evicted = warnings.optJSONObject(0);
+                        warnings.remove(0);
+                        if (warningDate(evicted) != null)
+                            state.put("earlier_warning", new JSONObject().put("date", evicted.getString("date"))
+                                .put("count", evicted.optInt("count")));
                     }
                     state.put("paused", warning);
                 } catch (org.json.JSONException e) {
@@ -2456,38 +2453,71 @@ public class MainActivity extends Activity {
         return Math.max(0, pacingWindow(provider, pacingState(prefs, provider), now).nextAt - now);
     }
 
+    static void recordEvent(SharedPreferences prefs, String event) {
+        String[] old = prefs.getString("qwen_events", "").split("\n");
+        StringBuilder log = new StringBuilder(java.time.Instant.now().toString()).append(" ").append(event);
+        for (int i = 0; i < Math.min(9, old.length) && !old[i].isEmpty(); i++) {
+            log.append('\n').append(old[i]);
+        }
+        prefs.edit().putString("qwen_events", log.toString()).apply();
+    }
+
     static JSONObject pacingState(SharedPreferences prefs, String provider) {
+        String key = "pacing_" + provider;
+        boolean invalid = false;
         try {
-            String saved = prefs.getString("pacing_" + provider, null);
-            if (saved != null) return new JSONObject(saved);
+            String saved = prefs.getString(key, null);
+            if (saved != null) {
+                JSONObject state = new JSONObject(saved);
+                for (String field : new String[]{"sends", "warnings"}) {
+                    if (state.optJSONArray(field) == null) state.put(field, new org.json.JSONArray());
+                }
+                return state;
+            }
+        } catch (org.json.JSONException | ClassCastException e) {
+            recordEvent(prefs, provider + " pacing record unreadable, restoring defaults");
+            invalid = true;
+        }
+        try {
             org.json.JSONArray sends = new org.json.JSONArray();
             long last = prefs.getLong("last_send_" + provider, 0);
             if (last > 0) sends.put(last / 1000.0);
-            return new JSONObject().put("schema", 1).put("sends", sends)
+            JSONObject fresh = new JSONObject().put("schema", 1).put("sends", sends)
                     .put("warnings", new org.json.JSONArray())
                     .put("paused", prefs.getBoolean("site_paused_" + provider, false) ? "Site warning" : "");
-        } catch (org.json.JSONException e) {
-            throw new IllegalStateException("Invalid pacing state", e);
+            if (invalid) prefs.edit().putString(key, fresh.toString()).apply();
+            return fresh;
+        } catch (org.json.JSONException impossible) {
+            return new JSONObject();
         }
     }
 
     static ChatPolicy.Window pacingWindow(String provider, JSONObject state, long now) {
         List<Long> sends = new ArrayList<>();
         org.json.JSONArray history = state.optJSONArray("sends");
-        for (int i = 0; i < history.length(); i++) sends.add(Math.round(history.optDouble(i) * 1000));
+        for (int i = 0; history != null && i < history.length(); i++) sends.add(Math.round(history.optDouble(i) * 1000));
         org.json.JSONArray warnings = state.optJSONArray("warnings");
         JSONObject warning = state.optJSONObject("earlier_warning");
         String today = ChatPolicy.day(now, ChatPolicy.ZONE).toString();
-        for (int i = warnings.length() - 1; i >= 0; i--) {
+        for (int i = warnings == null ? -1 : warnings.length() - 1; i >= 0; i--) {
             JSONObject record = warnings.optJSONObject(i);
-            if (record.optString("date").compareTo(today) < 0) {
+            if (warningDate(record) != null && record.optString("date").compareTo(today) < 0) {
                 warning = record;
                 break;
             }
         }
         return ChatPolicy.window(provider, sends, pacingSetting(state, 0), pacingSetting(state, 1),
-                pacingSetting(state, 2), warning == null ? null : java.time.LocalDate.parse(warning.optString("date")),
+                pacingSetting(state, 2), warningDate(warning),
                 warning == null ? 0 : warning.optInt("count"), now, ChatPolicy.ZONE);
+    }
+
+    private static java.time.LocalDate warningDate(JSONObject warning) {
+        if (warning == null) return null;
+        try {
+            return java.time.LocalDate.parse(warning.optString("date"));
+        } catch (java.time.format.DateTimeParseException invalid) {
+            return null;
+        }
     }
 
     static int pacingSetting(JSONObject state, int index) {
