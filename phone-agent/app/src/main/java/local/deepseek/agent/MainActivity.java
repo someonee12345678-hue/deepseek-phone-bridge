@@ -748,7 +748,7 @@ public class MainActivity extends Activity {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("watching", true).apply();
         runButton.setText("Pause watching");
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        int recovered = recoverInterrupted();
+        int recovered = recoverInterrupted() + recoverNoReply();
         String again = recovered == 0 ? "" : " " + recovered + " interrupted request(s) will be sent again, each in a new chat.";
         showStatus((restored
                 ? "Watcher restored."
@@ -831,7 +831,6 @@ public class MainActivity extends Activity {
         long jobStartedAt = 0;
         int userMessagesBeforeSend = 0;
         boolean sendAttempted;
-        AlertDialog reviewDialog;
         AlertDialog pasteDialog;
         int modelTries = 0;
         boolean surveyed = false;
@@ -859,7 +858,6 @@ public class MainActivity extends Activity {
         /** One line for the top bar: what this chatbot is doing now. */
         String summary() {
             if (sitePaused()) return "";
-            if (reviewDialog != null) return "waiting for prompt review";
             if (waitingForPaste()) return "handoff ready for you to paste in Qwen";
             if (PROVIDER_DEEPSEEK.equals(provider) && System.currentTimeMillis() < ChatPolicy.DEEPSEEK_RESUME_AT)
                 return "suspended until 16 Dec 2026, 21:13 Vancouver time";
@@ -1099,22 +1097,13 @@ public class MainActivity extends Activity {
                 return;
             }
             if (PROVIDER_DEEPSEEK.equals(provider)) {
+                // The automatic legal check stays (AGENTS.md rule 1). The per-message review tap is gone
+                // (17 Dec 2026, Micah: jobs from the server's triggers need no confirm, they are part of his
+                // workflow), so a DeepSeek job goes straight on once it passes this check and the pacing.
                 if (ChatPolicy.containsLegalTerms(job.name + "\n" + job.prompt)) {
                     stopJob(job, "DeepSeek cannot receive legal content, including fictional legal matters.");
                     return;
                 }
-                reviewDialog = new AlertDialog.Builder(MainActivity.this)
-                        .setTitle("Review DeepSeek prompt")
-                        .setMessage("Confirm the entire prompt is free of legal content, including fictional legal matters.\n\n"
-                                + job.prompt)
-                        .setPositiveButton("Confirm and send", (dialog, which) -> {
-                            reviewDialog = null;
-                            openReviewedJob(job);
-                        })
-                        .setNegativeButton("Reject", (dialog, which) -> rejectReview(job))
-                        .setOnCancelListener(dialog -> rejectReview(job))
-                        .show();
-                return;
             }
             openReviewedJob(job);
         }
@@ -1217,11 +1206,6 @@ public class MainActivity extends Activity {
             if (pasteDialog != null) { pasteDialog.dismiss(); pasteDialog = null; }
             finishJob(text);
             refreshPasteButton();
-        }
-
-        void rejectReview(WatchService.Job job) {
-            reviewDialog = null;
-            if (active == job) stopJob(job, "DeepSeek prompt review was declined.");
         }
 
         void openReviewedJob(WatchService.Job job) {
@@ -1525,8 +1509,8 @@ public class MainActivity extends Activity {
             if (job == null || web == null) return;
             boolean code = isCodeJob(job);
             if (responseTicks > 600) {
-                stopJob(job, code ? "Incomplete reply: timed out waiting for a complete diff."
-                                  : "Timed out waiting for a finished reply.");
+                resendOnce(job, code ? "Incomplete reply: timed out waiting for a complete diff."
+                                     : "Timed out waiting for a finished reply.");
                 return;
             }
             boolean observeQwen = PROVIDER_QWEN.equals(provider) && qwenModelChecked;
@@ -2375,6 +2359,28 @@ public class MainActivity extends Activity {
             status(reason);
         }
 
+        /**
+         * A request was sent but no finished reply came (17 Dec 2026: #150 and #151 were stopped for good
+         * this way and the lane stalled). Each request runs in its own new chat, so send it once more,
+         * after the usual pacing gap; a second miss stops it and reports the reason. A site warning never
+         * comes here: it pauses the chatbot instead (AGENTS.md rules 3 and 4).
+         */
+        void resendOnce(WatchService.Job job, String reason) {
+            SharedPreferences prefs = preferences();
+            if (prefs.getBoolean("resent_" + job.hash, false)) {
+                stopJob(job, reason + " It was already sent a second time, so it is stopped.");
+                return;
+            }
+            prefs.edit().putBoolean("resent_" + job.hash, true)
+                    .putLong("retry_at_" + job.hash, System.currentTimeMillis())
+                    .putString("state_" + job.hash, "retry_wait").commit();
+            busy = false;
+            active = null;
+            pendingFresh = null;
+            handler.removeCallbacks(replyTick);
+            status(reason + " Sending it once more in a new chat after the pacing gap.");
+        }
+
         void holdForRetry(WatchService.Job job, String reason) {
             if (sendAttempted) {
                 stopJob(job, reason);
@@ -2422,10 +2428,6 @@ public class MainActivity extends Activity {
 
         /** Requeue only interruptions before the send attempt. */
         void holdActive() {
-            if (reviewDialog != null) {
-                reviewDialog.dismiss();
-                reviewDialog = null;
-            }
             if (pasteDialog != null) {
                 pasteDialog.dismiss();
                 pasteDialog = null;
@@ -2444,17 +2446,16 @@ public class MainActivity extends Activity {
          */
         /**
          * Stop a job that has run JOB_STALL_MS without finishing, so the next one can start. Jobs that
-         * wait on Micah (the DeepSeek review, a Qwen paste) are left alone.
+         * wait on Micah (a Qwen paste) are left alone.
          */
         void checkStall(long now) {
             WatchService.Job job = active;
             if (!busy || job == null || jobStartedAt == 0 || now - jobStartedAt < JOB_STALL_MS) return;
-            if (reviewDialog != null || waitingForPaste()) return;
+            if (waitingForPaste()) return;
             long minutes = (now - jobStartedAt) / 60_000L;
             WatchService.recordStop(MainActivity.this, provider + " job " + job.name + " stalled for " + minutes + " min");
             if (sendAttempted) {
-                stopJob(job, "No finished reply from " + provider + " after " + minutes
-                        + " minutes, so this request was stopped to let the next one start.");
+                resendOnce(job, "No finished reply from " + provider + " after " + minutes + " minutes.");
             } else {
                 holdForRetry(job, provider + " was stuck for " + minutes + " minutes before sending.");
             }
@@ -2577,6 +2578,51 @@ public class MainActivity extends Activity {
             if (isRunningNow(hash)) continue;
             edit.putString(key, "retry_wait").putLong("retry_at_" + hash, now);
             count++;
+        }
+        if (count > 0) edit.apply();
+        return count;
+    }
+
+    static final String[] NO_REPLY_REASONS = {
+            "Timed out waiting for a finished reply", "Incomplete reply: timed out", "No finished reply from"};
+
+    static boolean noReplyReason(String text) {
+        String t = text == null ? "" : text.trim();
+        for (String reason : NO_REPLY_REASONS) if (t.startsWith(reason)) return true;
+        return false;
+    }
+
+    /**
+     * Requests an older version stopped for good because no finished reply came (0.7.8 and before; #150
+     * and #151 on 17 Dec 2026) get the same one extra send that ChatSlot.resendOnce gives now. Their
+     * .failed note is removed so a later outcome is reported fresh. Any other stop stays stopped.
+     */
+    private int recoverNoReply() {
+        if (outputTree == null) return 0;
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        java.util.Map<String, Uri> files;
+        try { files = HealthReader.listFiles(getContentResolver(), outputTree); }
+        catch (Exception e) { return 0; }
+        SharedPreferences.Editor edit = prefs.edit();
+        int count = 0;
+        long now = System.currentTimeMillis();
+        for (java.util.Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+            String key = entry.getKey();
+            if (!key.startsWith("state_") || !"blocked".equals(entry.getValue())) continue;
+            String hash = key.substring("state_".length());
+            if (hash.length() < 8 || prefs.getBoolean("resent_" + hash, false) || isRunningNow(hash)) continue;
+            String suffix = "_" + hash.substring(0, 8) + ".failed";
+            for (java.util.Map.Entry<String, Uri> file : files.entrySet()) {
+                if (!file.getKey().endsWith(suffix)) continue;
+                String note;
+                try { note = HealthReader.readNamed(getContentResolver(), outputTree.toString(), file.getKey()); }
+                catch (Exception e) { break; }
+                if (!noReplyReason(note)) break;
+                try { DocumentsContract.deleteDocument(getContentResolver(), file.getValue()); } catch (Exception ignored) {}
+                edit.putBoolean("resent_" + hash, true).putString(key, "retry_wait").putLong("retry_at_" + hash, now);
+                count++;
+                break;
+            }
         }
         if (count > 0) edit.apply();
         return count;
