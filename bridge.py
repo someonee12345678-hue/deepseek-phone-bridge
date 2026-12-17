@@ -394,7 +394,38 @@ def code_headers(body: str) -> tuple[str | None, list[str], bool]:
     return targets[0], paths, ready
 
 
-def prepare_target(checkouts: Path, target: str) -> tuple[Path, str]:
+LIVE_BRANCH = re.compile(r"deepseek/(\d+)")
+
+
+def set_aside_leftovers(checkouts: Path, name: str, base: str, queue_repo: str | None) -> bool:
+    """Move a checkout that an ended job left dirty, or on another branch, out of the way.
+
+    Inputs: the checkouts folder, the checkout's name, the target's default branch and the
+    bridge queue repository (None keeps the old behaviour: never move anything).
+    Outputs: True when the checkout was renamed to `<name>.held-<UTC time>`, so the caller
+    clones a fresh one. Nothing is deleted: the leftover changes stay in the renamed folder.
+    A checkout on `deepseek/<n>` is left alone while bridge issue n is still open, because
+    that job may still be committing or recovering its change.
+    Errors: BridgeError from git or gh; OSError from the rename.
+    """
+    checkout = checkouts / name
+    branch = git_output(checkout, "branch", "--show-current")
+    if not git_output(checkout, "status", "--porcelain") and branch == base:
+        return False
+    if queue_repo is None:
+        return False
+    live = LIVE_BRANCH.fullmatch(branch)
+    if live and run_gh(["api", f"repos/{queue_repo}/issues/{live.group(1)}",
+                        "--jq", ".state"]) != "closed":
+        return False
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    checkout.rename(checkouts / f"{name}.held-{stamp}")
+    print(f"Moved leftovers in {name} (branch {branch or 'none'}) to {name}.held-{stamp}.")
+    return True
+
+
+def prepare_target(checkouts: Path, target: str,
+                   queue_repo: str | None = None) -> tuple[Path, str]:
     name = target.split("/", 1)[1]
     checkouts.mkdir(parents=True, exist_ok=True)
     checkout = checkouts / name
@@ -404,9 +435,11 @@ def prepare_target(checkouts: Path, target: str) -> tuple[Path, str]:
         git_output(checkouts, "clone", "--", f"https://github.com/{target}.git", name)
     if not (checkout / ".git").is_dir() or repo_slug_from_remote(checkout) != target:
         raise BridgeError("Checkout origin does not match TARGET.")
+    base = run_gh(["api", f"repos/{target}", "--jq", ".default_branch"])
+    if set_aside_leftovers(checkouts, name, base, queue_repo):
+        git_output(checkouts, "clone", "--", f"https://github.com/{target}.git", name)
     if git_output(checkout, "status", "--porcelain"):
         raise BridgeError("Target checkout has local changes.")
-    base = run_gh(["api", f"repos/{target}", "--jq", ".default_branch"])
     if git_output(checkout, "branch", "--show-current") != base:
         raise BridgeError("Target checkout must be on its default branch.")
     git_output(checkout, "pull", "--ff-only", "origin", base)
@@ -1067,7 +1100,7 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
                 code_repo = Path(route["checkout"])
             else:
                 code_repo, head = prepare_target(
-                    checkouts or Path.home() / ".phone-bridge-checkouts", target
+                    checkouts or Path.home() / ".phone-bridge-checkouts", target, repo
                 )
                 route = {"target": target, "paths": paths, "ready": ready, "request": prompt,
                          "checkout": str(code_repo.resolve()), "head": head,
