@@ -121,6 +121,7 @@ final class BridgeHealth {
             int lineLevel;
             switch (r.appState) {
                 case "processing":
+                case "send_attempted":
                     lineLevel = now - placed > LONG_ANSWER_MS ? AMBER : GREEN;
                     line = "#" + r.issue + ": being answered now (sent " + ago(now - placed) + " ago).";
                     break;

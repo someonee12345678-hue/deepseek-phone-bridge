@@ -22,6 +22,7 @@ public final class BridgeHealthTest {
         missingPromptIsRed();
         lostReplyIsRed();
         answeredIsGreen();
+        sentRequestIsBeingAnswered();
         notStartedTurnsAmberAfterTwoMinutes();
         worstLevelWins();
         agoFormats();
@@ -107,6 +108,13 @@ public final class BridgeHealthTest {
     private static void answeredIsGreen() {
         check("answered request is green", run(beat(15_000L, 0), true,
                 new BridgeHealth.Request(52, "done", NOW - 60_000L, 0)).level == BridgeHealth.GREEN);
+    }
+
+    private static void sentRequestIsBeingAnswered() {
+        BridgeHealth.Result r = run(beat(15_000L, 0), true,
+                new BridgeHealth.Request(150, "send_attempted", NOW - 60_000L, 0));
+        check("sent request is green", r.level == BridgeHealth.GREEN);
+        check("sent request is not called unstarted", !String.join("\n", r.lines).contains("hasn't started"));
     }
 
     private static void notStartedTurnsAmberAfterTwoMinutes() {

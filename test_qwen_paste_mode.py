@@ -49,5 +49,25 @@ class QwenPasteModeTest(unittest.TestCase):
         self.assertIn("job.prompt.length() > QWEN_PASTE_MAX_CHARS", method(self.source, "showQwenHandoff"))
 
 
+    def test_open_qwen_keeps_the_other_page_full_size(self):
+        body = method(self.source, "openQwenForPaste")
+        self.assertIn("viewMode = 0;", body)
+        self.assertNotIn("viewMode = index + 1", body)
+
+
+class StallWatchdogTest(unittest.TestCase):
+    """17 Dec 2026: DeepSeek sat on #150 for 50 minutes with no reply and no timeout."""
+    source = MAIN.read_text(encoding="utf-8")
+
+    def test_health_refresh_runs_the_stall_check(self):
+        self.assertIn("slot.checkStall(now)", method(self.source, "showHealth"))
+
+    def test_stall_check_spares_jobs_waiting_on_micah_and_frees_the_slot(self):
+        body = method(self.source, "checkStall")
+        self.assertIn("reviewDialog != null || waitingForPaste()", body)
+        self.assertIn("stopJob(job", body)
+        self.assertIn("holdForRetry(job", body)
+        self.assertIn("jobStartedAt = System.currentTimeMillis()", method(self.source, "beginJob"))
+
 if __name__ == "__main__":
     unittest.main()
