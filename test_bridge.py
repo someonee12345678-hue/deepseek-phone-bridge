@@ -178,6 +178,33 @@ class RoutingTests(unittest.TestCase):
             self.assertFalse(submit(3, "DeepSeek", now + bridge.HANDOFF_INTERVAL_SECONDS - 1))
             self.assertTrue(submit(3, "DeepSeek", now + bridge.HANDOFF_INTERVAL_SECONDS))
 
+    def test_prompt_over_the_provider_cap_is_stopped_before_handoff(self):
+        for provider in ("DeepSeek", "Qwen"):
+            limit = job_protocol.PROVIDER_CHAR_LIMITS[provider]
+            for size, sent in ((limit - 1000, True), (limit + 1, False)):
+                with self.subTest(provider=provider, size=size), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    state_path = root / "state.json"
+                    issue = {"number": 1, "title": f"[{provider}] Fixture", "author": {"login": "owner"},
+                             "body": f"{bridge.PROTOCOL}\nPROMPT:\n" + "a" * size}
+                    with patch.object(bridge.time, "time", return_value=bridge.DEEPSEEK_RESUME_AT + 1), \
+                         patch.object(bridge, "existing_result_marker", return_value=False), \
+                         patch.object(bridge, "run_gh"), \
+                         patch.object(bridge, "report_code_state") as report:
+                        bridge.process_issue(issue, QUEUE, "owner", root, root, None,
+                                             bridge.read_state(state_path), state_path)
+                    self.assertEqual((root / bridge.make_input_name(1)).is_file(), sent)
+                    if sent:
+                        self.assertNotIn("too-long", [c.args[2] for c in report.call_args_list])
+                    else:
+                        self.assertEqual(report.call_args.args[2], "too-long")
+                        self.assertIn("Nothing was sent", report.call_args.args[3])
+
+    def test_length_cap_leaves_claude_alone(self):
+        self.assertIsNone(job_protocol.provider_length_error("Claude", "a" * 200_000))
+        self.assertIsNone(job_protocol.provider_length_error("DeepSeek", "a" * 36_000))
+        self.assertIn("36,001", job_protocol.provider_length_error("Qwen", "a" * 36_001))
+
     def test_legal_content_is_rejected_for_deepseek_only(self):
         header = "UNIVERSAL-BUILDER-JOB/1\nTASK: text\nPROVIDER: {}\nPROMPT:\n{}"
         title = "[Builder-Text] Fictional scene"
