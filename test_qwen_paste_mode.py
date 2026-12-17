@@ -69,5 +69,8 @@ class StallWatchdogTest(unittest.TestCase):
         self.assertIn("holdForRetry(job", body)
         self.assertIn("jobStartedAt = System.currentTimeMillis()", method(self.source, "beginJob"))
 
+    def test_a_request_sent_before_a_restart_is_sent_again(self):
+        self.assertIn('"send_attempted".equals(value)', method(self.source, "recoverInterrupted"))
+
 if __name__ == "__main__":
     unittest.main()

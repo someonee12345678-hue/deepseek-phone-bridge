@@ -2569,7 +2569,10 @@ public class MainActivity extends Activity {
         for (java.util.Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
             String key = entry.getKey();
             Object value = entry.getValue();
-            if (!key.startsWith("state_") || !("processing".equals(value) || "uncertain".equals(value))) continue;
+            // "send_attempted" too (17 Dec 2026): a request sent just before the app restarted has no page
+            // left to read its reply from, and nothing else ever picks it up again, so it is sent once more.
+            if (!key.startsWith("state_") || !("processing".equals(value) || "uncertain".equals(value)
+                    || "send_attempted".equals(value))) continue;
             String hash = key.substring("state_".length());
             if (isRunningNow(hash)) continue;
             edit.putString(key, "retry_wait").putLong("retry_at_" + hash, now);
