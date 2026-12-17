@@ -395,6 +395,7 @@ public class MainActivity extends Activity {
     private Button secondButton;
     private Button viewButton;
     private Button qwenPasteButton;
+    private boolean inForeground = false; // a chat page in the background stops updating (17 Dec 2026, #151)
     private int viewMode = 0; // 0 = both shown; 1 = first chatbot large; 2 = second chatbot large
     private final Set<String> completed = new HashSet<>();
     private TextView status;
@@ -604,9 +605,16 @@ public class MainActivity extends Activity {
      */
     private void applyViewMode() {
         for (int i = 0; i < slots.size(); i++) {
-            WebView page = slots.get(i).web;
+            ChatSlot slot = slots.get(i);
+            WebView page = slot.web;
             if (page == null) continue;
-            boolean large = viewMode == 0 || viewMode == i + 1 || slots.size() == 1;
+            // A page waiting for a reply keeps its space: shrunk to one pixel it shows no reply (17 Dec 2026).
+            boolean working = slot.busy && !slot.waitingForPaste();
+            boolean large = viewMode == 0 || viewMode == i + 1 || slots.size() == 1 || working;
+            android.view.ViewGroup.LayoutParams now = page.getLayoutParams();
+            if (now instanceof LinearLayout.LayoutParams
+                    && ((LinearLayout.LayoutParams) now).weight == (large ? 1f : 0f)
+                    && now.height == (large ? 0 : 1)) continue;
             page.setLayoutParams(large
                     ? new LinearLayout.LayoutParams(-1, 0, 1)
                     : new LinearLayout.LayoutParams(-1, 1, 0));
@@ -828,6 +836,7 @@ public class MainActivity extends Activity {
         String lastCandidate = "";
         int stableTicks = 0;
         int responseTicks = 0;
+        int hiddenTicks = 0;
         long jobStartedAt = 0;
         int userMessagesBeforeSend = 0;
         boolean sendAttempted;
@@ -1082,7 +1091,7 @@ public class MainActivity extends Activity {
                 qwenPageGeneration++;
                 qwenModelChecked = false;
             }
-            busy = true; active = job; jobStartedAt = System.currentTimeMillis(); stableTicks = 0; responseTicks = 0; lastCandidate = ""; userMessagesBeforeSend = 0; sendAttempted = false;
+            busy = true; active = job; jobStartedAt = System.currentTimeMillis(); stableTicks = 0; responseTicks = 0; hiddenTicks = 0; lastCandidate = ""; userMessagesBeforeSend = 0; sendAttempted = false;
             modelTries = 0; modelReloaded = false; modelReport.setLength(0); surveyed = false;
             if (!getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                     .putString("state_" + job.hash, "processing").commit()) {
@@ -1503,10 +1512,24 @@ public class MainActivity extends Activity {
             });
         }
 
+        /** The page can only show a reply while the app is open and the page is not shrunk to one pixel. */
+        boolean pageCanUpdate() {
+            return inForeground && web != null && web.getHeight() > 1;
+        }
+
         void checkReply() {
-            responseTicks++;
             WatchService.Job job = active;
             if (job == null || web == null) return;
+            if (pageCanUpdate()) {
+                responseTicks++;
+            } else {
+                // #151 (17 Dec 2026) timed out twice while its page was off screen. The reply clock and the
+                // stall clock wait until the page can update again; the page is still read in case it did.
+                jobStartedAt += 1200;
+                if (hiddenTicks++ % 50 == 0) {
+                    status("Waiting for " + provider + "'s reply. Its page is off screen, so the wait clock is paused until the Folder Agent is open.");
+                }
+            }
             boolean code = isCodeJob(job);
             if (responseTicks > 600) {
                 resendOnce(job, code ? "Incomplete reply: timed out waiting for a complete diff."
@@ -2368,6 +2391,7 @@ public class MainActivity extends Activity {
         void resendOnce(WatchService.Job job, String reason) {
             SharedPreferences prefs = preferences();
             if (prefs.getBoolean("resent_" + job.hash, false)) {
+                prefs.edit().putBoolean("recovered_080_" + job.hash, true).apply();
                 stopJob(job, reason + " It was already sent a second time, so it is stopped.");
                 return;
             }
@@ -2610,7 +2634,9 @@ public class MainActivity extends Activity {
             String key = entry.getKey();
             if (!key.startsWith("state_") || !"blocked".equals(entry.getValue())) continue;
             String hash = key.substring("state_".length());
-            if (hash.length() < 8 || prefs.getBoolean("resent_" + hash, false) || isRunningNow(hash)) continue;
+            // 0.8.0: a no-reply stop from an older version may have happened while the page was off screen
+            // (#151, twice on 17 Dec 2026), so each such job gets one more send, once.
+            if (hash.length() < 8 || prefs.getBoolean("recovered_080_" + hash, false) || isRunningNow(hash)) continue;
             String suffix = "_" + hash.substring(0, 8) + ".failed";
             for (java.util.Map.Entry<String, Uri> file : files.entrySet()) {
                 if (!file.getKey().endsWith(suffix)) continue;
@@ -2619,7 +2645,8 @@ public class MainActivity extends Activity {
                 catch (Exception e) { break; }
                 if (!noReplyReason(note)) break;
                 try { DocumentsContract.deleteDocument(getContentResolver(), file.getValue()); } catch (Exception ignored) {}
-                edit.putBoolean("resent_" + hash, true).putString(key, "retry_wait").putLong("retry_at_" + hash, now);
+                edit.putBoolean("resent_" + hash, true).putBoolean("recovered_080_" + hash, true)
+                        .putString(key, "retry_wait").putLong("retry_at_" + hash, now);
                 count++;
                 break;
             }
@@ -2960,6 +2987,7 @@ public class MainActivity extends Activity {
 
     private void refreshStatus() {
         refreshPasteButton();
+        applyViewMode();
         if (status == null) return;
         StringBuilder text = new StringBuilder(generalStatus);
         for (ChatSlot slot : slots) {
@@ -3207,6 +3235,16 @@ public class MainActivity extends Activity {
 
     private void holdActive() {
         for (ChatSlot slot : slots) slot.holdActive();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        inForeground = true;
+    }
+
+    @Override protected void onPause() {
+        inForeground = false;
+        super.onPause();
     }
 
     @Override protected void onDestroy() {

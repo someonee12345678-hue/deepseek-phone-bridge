@@ -100,6 +100,37 @@ class NoReplyResendTest(unittest.TestCase):
             self.assertIn(reason, self.source)
 
 
+class PageOffScreenTest(unittest.TestCase):
+    """17 Dec 2026: #151 timed out twice while DeepSeek's page was off screen or shrunk behind Qwen."""
+    source = MAIN.read_text(encoding="utf-8")
+
+    def test_reply_clock_runs_only_while_the_page_can_update(self):
+        body = method(self.source, "checkReply")
+        self.assertIn("pageCanUpdate()", body)
+        self.assertLess(body.index("pageCanUpdate()"), body.index("responseTicks++"))
+        self.assertIn("jobStartedAt += 1200", body)
+        self.assertLess(body.index("responseTicks++"), body.index("responseTicks > 600"))
+        can = method(self.source, "pageCanUpdate")
+        self.assertIn("inForeground", can)
+        self.assertIn("web.getHeight() > 1", can)
+
+    def test_foreground_follows_the_activity(self):
+        self.assertIn("inForeground = true;", method(self.source, "onResume"))
+        self.assertIn("inForeground = false;", method(self.source, "onPause"))
+
+    def test_a_page_waiting_for_a_reply_is_never_shrunk(self):
+        body = method(self.source, "applyViewMode")
+        self.assertIn("slot.busy && !slot.waitingForPaste()", body)
+        self.assertIn("|| working", body)
+        self.assertIn("applyViewMode()", method(self.source, "refreshStatus"))
+
+    def test_older_no_reply_stops_get_one_more_send_once(self):
+        body = method(self.source, "recoverNoReply")
+        self.assertIn('"recovered_080_" + hash', body)
+        self.assertNotIn('getBoolean("resent_" + hash', body)
+        self.assertIn('"recovered_080_" + job.hash', method(self.source, "resendOnce"))
+
+
 class DeepSeekNoReviewTapTest(unittest.TestCase):
     """17 Dec 2026, Micah: jobs started by the server's triggers need no confirm tap."""
     source = MAIN.read_text(encoding="utf-8")
