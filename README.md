@@ -37,6 +37,8 @@ In the Android app, tap **Chatbot** and pick DeepSeek, Claude or Qwen to choose 
 
 The selectors for the two chat sites can change over time. If the app cannot identify the composer, send control, or finished answer, it holds the request instead of silently resending it. Claude support must still be confirmed on the target phone after building and installing this version.
 
+**apccs jobs when Codex is out (17 Dec 2026).** Micah turned OpenCode off; the Folder Agent is now Codex's backup. `apccs_relay.py` runs inside the bridge (every 5 minutes, with the phone's own GitHub sign-in, no new key). It takes the oldest apccs job labelled `muse-lane` (what Codex CI puts on a job when Codex is out of usage), checks it can go to DeepSeek, and opens one `[Builder-Code]` job here for it. The apccs job gets `folder-agent-taken`; when the bridge opens the draft pull request, the relay posts its link on the apccs job. A job it can't do gets `folder-agent-held` and keeps `muse-lane`, so Codex takes it after its reset: legal wording (never sent to DeepSeek or any other chatbot), a `.github/` file, a research job, no files named in backticks, more than 32 files, over 36,000 characters, or a bridge job that failed or gave no result in a day. One apccs job at a time; the usual pacing decides when DeepSeek is sent anything. Chatbot text never goes to the public apccs repository, only the pull request link or a fixed reason. Qwen isn't used for these until its terms are read.
+
 ## Termux setup
 
 Install the tools and sign in to GitHub:

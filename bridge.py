@@ -27,6 +27,7 @@ from apk_job import (
     ApkBuildError, BRIDGE_REPO, BUILD_TITLE, StaleWorkerError, build_apk, build_body,
     checkout_head, factory_state, require_current_head, requested_commit, verify_source,
 )
+from apccs_relay import ApccsRelay
 from job_protocol import (
     CODE_TITLE_PREFIX as GENERIC_CODE_TITLE_PREFIX,
     TEXT_TITLE_PREFIX as GENERIC_TEXT_TITLE_PREFIX,
@@ -1508,6 +1509,10 @@ def main() -> int:
         state = read_state(args.state)
         diagnostics = DiagnosticsPublisher(args.input)
         crashes = CrashPublisher(args.input)
+        # Owner, 17 Dec 2026: OpenCode off; the Folder Agent builds the apccs jobs Codex hands off.
+        relay = (ApccsRelay(run_gh, gh_json, args.input, args.repo, args.owner,
+                            issue_author_has_write_access)
+                 if args.repo.casefold() == DIAGNOSTICS_REPO else None)
         failure_streak = 0
         open_numbers: set[int] = set()
         health = {"pid": pid, "started_at": started_at,
@@ -1522,6 +1527,11 @@ def main() -> int:
                 open_numbers = {i["number"] for i in issues if isinstance(i.get("number"), int)}
                 crashes.tick()
                 diagnostics.tick(issues if args.repo.casefold() == DIAGNOSTICS_REPO else None)
+                if relay is not None:
+                    try:
+                        relay.tick()
+                    except (BridgeError, OSError, ValueError, KeyError, TypeError) as exc:
+                        print(f"{stamp()} apccs relay warning: {public_error(exc)}", file=sys.stderr)
                 for issue in sorted(issues, key=lambda x: x.get("number", 0)):
                     try:
                         if issue.get("title") == DIAGNOSTICS_TITLE:
