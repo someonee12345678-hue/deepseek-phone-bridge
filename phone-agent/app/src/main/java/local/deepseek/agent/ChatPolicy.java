@@ -33,7 +33,7 @@ final class ChatPolicy {
             + "plaintiffs?|defendants?|prosecut\\w*|subpoenas?|affidavits?|indictments?|"
             + "legislation|ordinances?|jurisdiction|contracts?|torts?|arbitration|"
             + "legaltech|legalese|civil[\\W_]+rights|criminal[\\W_]+charges|uclrcde|canlii|tribunals?|self[\\W_]*represented)\\b",
-            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CHARACTER_CLASS);
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
 
     static boolean containsLegalTerms(String text) {
         return LEGAL_TERMS.matcher(Normalizer.normalize(text, Normalizer.Form.NFKC).replace('_', ' ')).find();
