@@ -45,6 +45,21 @@ def validate_provider_content(provider: str, *parts: str) -> None:
         raise ProtocolError(DEEPSEEK_LEGAL_BLOCK)
 
 
+# Per-message size caps for the phone chat sites, in characters, with room to spare.
+# DeepSeek's web chat takes about 40,000 characters a message (Sixth Tone, 16 Nov 2026).
+# Qwen Chat publishes no figure, so it gets the same cap until one is known.
+PROVIDER_CHAR_LIMITS = {"DeepSeek": 36_000, "Qwen": 36_000}
+
+
+def provider_length_error(provider: str, text: str) -> str | None:
+    """Return a stop message when text is over the provider's per-message cap, else None."""
+    limit = PROVIDER_CHAR_LIMITS.get(provider)
+    if limit is None or len(text) <= limit:
+        return None
+    return (f"Too long for {provider}: {len(text):,} characters, and the cap is {limit:,}. "
+            "Nothing was sent. Split the job into smaller ones, or list fewer FILES.")
+
+
 def _validated_paths(value: str) -> list[str]:
     paths = [part.strip() for part in value.split(",")]
     if not paths or len(paths) > MAX_FILES or len(paths) != len(set(paths)):

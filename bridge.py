@@ -35,6 +35,7 @@ from job_protocol import (
     DEEPSEEK_LEGAL_BLOCK,
     parse_generic_job,
     validate_provider_content,
+    provider_length_error,
 )
 
 
@@ -1104,6 +1105,10 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
         if existing is not None:
             input_path.unlink()
     elif existing != expected:
+        too_long = provider_length_error(provider, expected)
+        if too_long:
+            report_code_state(repo, number, "too-long", too_long)
+            return
         now = time.time()
         if provider == "DeepSeek" and now < DEEPSEEK_RESUME_AT:
             return
