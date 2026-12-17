@@ -10,9 +10,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import fcntl
+import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -98,6 +100,26 @@ EDIT_BLOCK_INSTRUCTIONS = (
     "Use one block per change; several blocks may name the same file. To create a new file, "
     "leave the part between SEARCH and ======= empty. Put all blocks inside one code block. "
     "Do not include prose, shell commands, or anything outside the code block."
+)
+# Whole files (17 Dec 2026): Micah's Qwen pastes for legal jobs 538-540 (bridge #147-#149) gave
+# whole new files, not edit blocks, so nothing was applied. Qwen is paste mode, so every failed
+# try costs Micah another paste. New Qwen code jobs ask for whole files, which a chat answers best
+# for new files, with edit blocks still allowed for a small change to a long file. patch_apply.py
+# reads edit blocks, diffs and whole files from any chatbot.
+WHOLE_FILE_PROVIDERS = ("Qwen",)
+WHOLE_FILE_INSTRUCTIONS = (
+    "Reply with whole files. For each file you create or change, write one line:\n"
+    "FILE: <path from the FILES list>\n"
+    "then the complete new file in one code block right under it. The code block replaces the "
+    "whole file, so give every line of it; never write \"rest unchanged\" or leave parts out. "
+    "To change only a few lines of a long existing file, you may use an edit block instead:\n"
+    "FILE: <path from the FILES list>\n"
+    "<<<<<<< SEARCH\n"
+    "<lines copied exactly from the file, enough to be unique>\n"
+    "=======\n"
+    "<the new lines>\n"
+    ">>>>>>> REPLACE\n"
+    "Only use paths from the FILES list. Do not include shell commands."
 )
 # How many times a code reply that can't be applied is sent back to the chatbot, with the reason,
 # before the job is held for a person. Before 9 Dec 2026 such a job looped in "Recovery held".
@@ -806,7 +828,8 @@ def repo_slug_from_remote(repo_path: Path) -> str:
 
 def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
                    issue_title: str, *, queue_repo: str = "", target: str = "",
-                   pinned_head: str = "", ready: bool = False) -> tuple[str, str]:
+                   pinned_head: str = "", ready: bool = False,
+                   paths: list[str] | None = None) -> tuple[str, str]:
     root = Path(git_output(repo_path, "rev-parse", "--show-toplevel")).resolve()
     repo_slug = repo_slug_from_remote(root)
     if target and (root != repo_path.resolve() or repo_slug != target):
@@ -841,7 +864,7 @@ def create_code_pr(repo_path: Path, response_path: Path, issue_number: int,
         raise BridgeError(f"Patch tool is missing: {patch_tool}")
     applied = subprocess.run(
         [sys.executable, str(patch_tool), "--repo", str(root), "--response", str(response_path),
-         "--apply", "--branch", branch],
+         "--apply", "--branch", branch, *(["--files", ",".join(paths)] if paths else [])],
         text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
     )
     if applied.returncode:
@@ -936,7 +959,7 @@ def resume_interrupted_code_pr(repo_path: Path, response_path: Path, issue_numbe
     try:
         from patch_apply import APPLY_OPTIONS, load_patch
 
-        patch, _ = load_patch(response_path, root, pinned_head)
+        patch, _ = load_patch(response_path, root, pinned_head, allowed_paths)
     except (ImportError, OSError, UnicodeError, ValueError) as exc:
         raise BridgeError("Recovery held: the saved patch cannot be verified.") from exc
     with tempfile.TemporaryDirectory(prefix="phone-bridge-recovery-") as directory:
@@ -1133,10 +1156,13 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
             detail = str(exc) if isinstance(exc, BridgeError) and str(exc).startswith(("FILES ", "Provide one ", "Issue body ", "Target checkout ", "Checkout origin ")) else "Check the target checkout and GitHub connection."
             report_code_state(repo, number, "failed", f"Failed to prepare job: {detail}")
             return
+    # Requests already on the phone keep the format they were placed with (see handoff below).
+    whole_files = bool(code_mode and provider in WHOLE_FILE_PROVIDERS and current.get(
+        "whole_files", not (current.get("input") or current.get("output"))))
     if code_mode:
         # Edit blocks, not diffs (9 Dec 2026): bridge #73's diff was rejected by git. The phone app
         # saves this kind of reply as plain text, and patch_apply.py turns the blocks into a diff.
-        prompt = prompt.rstrip() + "\n\n" + EDIT_BLOCK_INSTRUCTIONS
+        prompt = prompt.rstrip() + "\n\n" + (WHOLE_FILE_INSTRUCTIONS if whole_files else EDIT_BLOCK_INSTRUCTIONS)
     reask = current.get("reask_note") if code_mode else None
     # Handoffs already on the phone keep the wording they were placed with: rewording one would
     # make it a new request and send it again.
@@ -1208,7 +1234,11 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
            if current.get("output") == response_path.name and "publish_result" in current else {}),
         **({"route": route} if routed else {}),
         **({"handoff_script": True} if handoff else {}),
-        **({key_name: current[key_name] for key_name in ("reasks", "reask_note", "pacing_notified") if key_name in current}),
+        **({"whole_files": True} if whole_files else {}),
+        **({"received": current["received"]}
+           if current.get("output") == response_path.name and "received" in current else {}),
+        **({key_name: current[key_name] for key_name in ("reasks", "reask_note", "pacing_notified", "format_retry")
+            if key_name in current}),
     }
     atomic_json(state_path, state)
     sent_path = output_dir / response_path.name.replace(".response.txt", ".sent")
@@ -1231,12 +1261,18 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
                 report_code_state(repo, number, "applied", f"Diff applied in {target_repo}.")
             comment_code_and_close(repo, number, pr_url, state, state_path, input_name)
             return
+        if (str(job.get("apply_attempt", "")).startswith(APPLY_STAGE) and routed and route
+                and route.get("target") != SMOKE_TARGET):
+            # 17 Dec 2026: a held reply that the bridge can read now (whole files) is applied once,
+            # so Micah doesn't paste the same Qwen job again. retry_saved_reply clears apply_attempt.
+            retry_saved_reply(repo, number, job, state, state_path, output_dir, response_path,
+                              code_repo, route)
         if "apply_attempt" in job:
             if str(job["apply_attempt"]).startswith(APPLY_STAGE):
                 # Nothing was committed, so there is nothing to recover: send it back, or hold it.
                 if not reask_after_rejected_reply(repo, number, job, state, state_path, input_dir,
                                                   response_path, code_repo, job["apply_attempt"]):
-                    report_code_state(repo, number, "failed", job["apply_attempt"])
+                    report_code_state(repo, number, "failed", failure_text(job))
                 return
             if routed and route and route.get("target") != SMOKE_TARGET:
                 try:
@@ -1272,7 +1308,7 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
                 pr_url, target_repo = create_code_pr(
                     code_repo, response_path, number, title, queue_repo=repo,
                     target=route.get("target", ""), pinned_head=route.get("head", ""),
-                    ready=route.get("ready", False),
+                    ready=route.get("ready", False), paths=route.get("paths") or None,
                 )
         except (BridgeError, OSError) as exc:
             stage = str(exc) if isinstance(exc, PublishError) else "Check target checkout or branch state"
@@ -1280,12 +1316,14 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
             if isinstance(exc, PublishError) and exc.diagnostics:
                 message += "\n\n" + "\n".join(exc.diagnostics)
             job["apply_attempt"] = message
+            if isinstance(exc, PublishError) and str(exc) == APPLY_STAGE:
+                job["received"] = received_note(response_path)
             atomic_json(state_path, state)
             if (isinstance(exc, PublishError) and str(exc) == APPLY_STAGE
                     and reask_after_rejected_reply(repo, number, job, state, state_path, input_dir,
                                                    response_path, code_repo, message)):
                 return
-            report_code_state(repo, number, "failed", message)
+            report_code_state(repo, number, "failed", failure_text(job))
             return
         job["publish_result"] = [pr_url, target_repo]
         atomic_json(state_path, state)
@@ -1325,15 +1363,121 @@ def reask_after_rejected_reply(repo: str, number: int, job: dict, state: dict, s
     job["reask_note"] = (
         f"YOUR PREVIOUS REPLY COULD NOT BE APPLIED (try {reasks + 2} of {MAX_REASKS + 1}): "
         f"{reason.strip()[:600]}\n"
-        "Copy every SEARCH part exactly from the FILES content above, then reply again with the full set of edit blocks."
+        + ("Reply again with every file in full, each in its own code block under its own FILE: line."
+           if job.get("whole_files") else
+           "Copy every SEARCH part exactly from the FILES content above, then reply again with the full set of edit blocks.")
     )
     job.pop("apply_attempt", None)
     job.pop("recovery_attempt", None)
     job["status"] = "reasked"
     atomic_json(state_path, state)
+    received = job.pop("received", "")
     report_code_state(repo, number, f"reasked-{reasks + 1}",
                       f"The reply could not be applied, so it was sent back to the chatbot with the reason "
-                      f"(try {reasks + 2} of {MAX_REASKS + 1}): {reason.strip()[:300]}")
+                      f"(try {reasks + 2} of {MAX_REASKS + 1}): {reason.strip()[:300]}"
+                      + (f"\n\n{received}" if received else ""))
+    atomic_json(state_path, state)
+    return True
+
+
+def received_note(response_path: Path) -> str:
+    """Describe a saved reply that could not be applied, for the bridge issue (never the chatbot).
+
+    Inputs: the saved reply. Outputs: patch_apply.describe_reply's note, or "" when it can't be
+    read. Errors: none.
+    """
+    try:
+        from patch_apply import describe_reply
+        return describe_reply(response_path.read_text(encoding="utf-8", errors="replace"))
+    except (ImportError, OSError):
+        return ""
+
+
+def failure_text(job: dict) -> str:
+    """The failure message for the issue: the stage, then what the reply held when known."""
+    received = job.get("received")
+    return str(job.get("apply_attempt", "")) + (f"\n\n{received}" if received else "")
+
+
+def saved_replies(output_dir: Path, response_path: Path, input_name: str | None) -> list[Path]:
+    """The held reply first, then the earlier rejected replies to the same job, newest first."""
+    replies = [response_path] if response_path.is_file() else []
+    if input_name:
+        base = re.sub(r"(?i)\.txt$", "", input_name)
+        numbered = []
+        for path in output_dir.glob(glob.escape(base) + "_*.rejected*.txt"):
+            match = re.search(r"\.rejected(\d+)\.txt$", path.name)
+            if match:
+                numbered.append((int(match.group(1)), path))
+        replies += [path for _number, path in sorted(numbered, reverse=True)]
+    return replies
+
+
+def retry_saved_reply(repo: str, number: int, job: dict, state: dict, state_path: Path,
+                      output_dir: Path, response_path: Path, code_repo: Path | None,
+                      route: dict[str, Any]) -> bool:
+    """Apply a held code reply once more when the bridge can now read it as whole files.
+
+    Inputs: the job, its saved replies and its pinned route. Once per job, the held reply and the
+    earlier rejected ones are read again; the newest that gives whole files for the job's FILES is
+    put back as the reply to apply. Outputs: True when apply_attempt was cleared so the caller
+    applies it now; False when nothing changed. When none can be read, the issue gets a note of
+    what the held reply was, once. Errors: none; git problems leave the job held.
+    """
+    if job.get("format_retry") or code_repo is None:
+        return False
+    paths, head = route.get("paths"), route.get("head")
+    if not isinstance(paths, list) or not paths or not isinstance(head, str):
+        return False
+    try:
+        from patch_apply import PatchError, load_patch, reply_format
+    except ImportError:
+        return False
+    chosen = None
+    for candidate in saved_replies(output_dir, response_path, job.get("input")):
+        try:
+            text = candidate.read_text(encoding="utf-8")
+            if reply_format(text, paths) != "whole files":
+                continue
+            load_patch(candidate, Path(code_repo), head, paths)
+        except (PatchError, OSError, UnicodeError, BridgeError):
+            continue
+        chosen = candidate
+        break
+    if chosen is None:
+        job["format_retry"] = True
+        if response_path.is_file() and not job.get("received"):
+            job["received"] = received_note(response_path)
+        atomic_json(state_path, state)
+        return False
+    try:
+        root = Path(git_output(Path(code_repo), "rev-parse", "--show-toplevel")).resolve()
+        base = run_gh(["api", f"repos/{repo_slug_from_remote(root)}", "--jq", ".default_branch"])
+        if git_output(root, "branch", "--show-current") != base or git_output(root, "status", "--porcelain"):
+            return False
+        if git_output(root, "rev-parse", "HEAD") != head:
+            # Another job pulled newer commits into this clean, bridge-managed checkout. Go back to
+            # the pinned base the reply was written against; the next pickup pulls again.
+            git_output(root, "merge-base", "--is-ancestor", head, "HEAD")
+            git_output(root, "reset", "--keep", head)
+        if chosen != response_path:
+            if response_path.is_file():
+                taken = {p.name for p in output_dir.iterdir()}
+                spare = 1
+                while response_path.name.replace(".response.txt", f".rejected{spare}.txt") in taken:
+                    spare += 1
+                response_path.replace(response_path.with_name(
+                    response_path.name.replace(".response.txt", f".rejected{spare}.txt")))
+            shutil.copyfile(chosen, response_path)
+    except (BridgeError, OSError, subprocess.SubprocessError):
+        return False
+    job["format_retry"] = True
+    job.pop("apply_attempt", None)
+    job.pop("received", None)
+    atomic_json(state_path, state)
+    which = "the last reply" if chosen == response_path else "an earlier reply to the same job"
+    report_code_state(repo, number, "retry-saved",
+                      f"Trying {which} again: it gives whole files, which the bridge can apply now.")
     return True
 
 

@@ -220,6 +220,189 @@ def edits_to_patch(edits: list[tuple[str, str, str]], read_file) -> str:
     return "".join(parts)
 
 
+# Whole files (17 Dec 2026). Micah's three Qwen pastes for legal jobs 538-540 (bridge #147-#149)
+# came back with no edit blocks and no diff, so nothing was applied. Chat models often answer a
+# code job with each whole file in its own code block, under a line that names the file:
+#   FILE: code/new_module.py
+#   ```python
+#   ...the complete file...
+#   ```
+# Only paths from the job's FILES list are taken. The file's name may also be in the code block's
+# label, in a comment on its first line, or in a heading just above it. With one listed file and
+# one code block, that block is the file. A whole file replaces the file, so the usual
+# git apply --check, allowed paths and review steps all stay the same.
+FENCE_OPEN_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
+COMMENT_START_RE = re.compile(r"^\s*(#|//|--|/\*|<!--|;|%|\*)")
+WHOLE_FILE_LOOKBACK = 3
+# A whole file replaces the file, so a block that skips part of it ("# ... rest unchanged ...")
+# would delete code. Such a block is refused for a file that already exists.
+PLACEHOLDER_RE = re.compile(
+    r"^\s*(?:#|//|/\*|<!--|--|;)?\s*(?:\.\.\.|…)\s*(?:\(?\s*)(?:rest|remaining|existing|other|unchanged|same)\b"
+    r"|(?:rest|remainder) of (?:the )?(?:file|code|module|class)\b.*\b(?:unchanged|as before|same|omitted)",
+    re.IGNORECASE)
+
+
+def fenced_blocks(response: str) -> list[tuple[int, str, str]]:
+    """Find the code blocks in a reply.
+
+    Inputs: the reply text. Outputs: (line number of the opening fence, label, content) for each
+    block, in order. Errors: PatchError when a code block is never closed.
+    """
+    lines = response.replace("\r\n", "\n").split("\n")
+    blocks: list[tuple[int, str, str]] = []
+    index = 0
+    while index < len(lines):
+        opening = FENCE_OPEN_RE.match(lines[index])
+        if not opening:
+            index += 1
+            continue
+        indent, fence, label = opening.group(1), opening.group(2), opening.group(3).strip()
+        closing = re.compile(r"^[ \t]*" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}[ \t]*$")
+        body: list[str] = []
+        end = index + 1
+        while end < len(lines) and not closing.match(lines[end]):
+            line = lines[end]
+            body.append(line[len(indent):] if indent and line.startswith(indent) else line)
+            end += 1
+        if end >= len(lines):
+            raise PatchError("Whole file: a code block in the reply is not closed.")
+        blocks.append((index, label, "\n".join(body)))
+        index = end + 1
+    return blocks
+
+
+def _named_path(text: str, allowed: list[str]) -> str | None:
+    """Return the one listed path that a line names, by full path or by a file name only it has."""
+    found = [path for path in allowed if path in text]
+    if len(found) == 1:
+        return found[0]
+    if found:
+        longest = max(found, key=len)
+        if all(path in longest for path in found):
+            return longest
+        return None
+    names = {}
+    for path in allowed:
+        names.setdefault(PurePosixPath(path).name, []).append(path)
+    hits = [paths[0] for name, paths in names.items()
+            if len(paths) == 1 and re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(name) + r"(?![A-Za-z0-9_-])", text)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def looks_like_diff(response: str) -> bool:
+    """True when the reply is a unified diff, bare or in a code block."""
+    if response.lstrip("\ufeff \t\r\n").startswith("diff --git "):
+        return True
+    try:
+        blocks = fenced_blocks(response)
+    except PatchError:
+        return False
+    return any(content.lstrip().startswith("diff --git ") for _start, _label, content in blocks)
+
+
+def parse_whole_files(response: str, allowed: list[str]) -> dict[str, str]:
+    """Return {path: complete new content} for the whole files in a reply.
+
+    Inputs: the reply text and the job's FILES list. Outputs: one entry per listed file the reply
+    gives in full; empty when it gives none. Errors: PatchError for an unclosed code block, two
+    code blocks for the same file, or an empty file.
+    """
+    blocks = fenced_blocks(response)
+    lines = response.replace("\r\n", "\n").split("\n")
+    files: dict[str, str] = {}
+    previous_end = -1
+    for start, label, content in blocks:
+        path = _named_path(label, allowed)
+        if path is None:
+            first = next((line for line in content.split("\n") if line.strip()), "")
+            if COMMENT_START_RE.match(first):
+                path = _named_path(first, allowed)
+        if path is None:
+            seen = 0
+            for back in range(start - 1, previous_end, -1):
+                if not lines[back].strip():
+                    continue
+                path = _named_path(lines[back], allowed)
+                seen += 1
+                if path is not None or seen >= WHOLE_FILE_LOOKBACK:
+                    break
+        previous_end = start + content.count("\n") + 2
+        if path is None and len(allowed) == 1 and len(blocks) == 1:
+            path = allowed[0]
+        if path is None:
+            continue
+        if path in files:
+            raise PatchError(f"Whole file: the reply has two code blocks for {path}; give each file once.")
+        if not content.strip():
+            raise PatchError(f"Whole file: the code block for {path} is empty.")
+        files[path] = content if content.endswith("\n") else content + "\n"
+    return files
+
+
+def files_to_patch(files: dict[str, str], read_file) -> str:
+    """Turn {path: complete new content} into a Git unified diff against the base files."""
+    parts = []
+    for path, after in files.items():
+        before = read_file(path)
+        if before == after:
+            continue
+        if before is not None and any(PLACEHOLDER_RE.search(line) for line in after.split("\n")):
+            raise PatchError(f"Whole file: the code block for {path} leaves part of the file out "
+                             "(a line says the rest is unchanged). Give the complete file, or use edit blocks.")
+        old_lines = [] if before is None else before.splitlines(keepends=True)
+        new_lines = after.splitlines(keepends=True)
+        if old_lines and not old_lines[-1].endswith("\n"):
+            old_lines[-1] += "\n"
+        header = f"diff --git a/{path} b/{path}\n"
+        if before is None:
+            header += "new file mode 100644\n"
+        body = "".join(difflib.unified_diff(
+            old_lines, new_lines,
+            fromfile="/dev/null" if before is None else f"a/{path}", tofile=f"b/{path}", n=3))
+        parts.append(header + body)
+    if not parts:
+        raise PatchError("Whole file: the files in the reply are the same as the current files.")
+    return "".join(parts)
+
+
+def reply_format(response: str, allowed: list[str] | None = None) -> str:
+    """Name the reply's format: "edit blocks", "diff", "whole files" or "none"."""
+    if has_edit_blocks(response):
+        return "edit blocks"
+    if looks_like_diff(response):
+        return "diff"
+    if allowed:
+        try:
+            if parse_whole_files(response, allowed):
+                return "whole files"
+        except PatchError:
+            return "whole files"
+    return "none"
+
+
+def describe_reply(response: str, max_lines: int = 15, max_chars: int = 1200) -> str:
+    """Say what a reply that could not be applied held, so a person can see it on the issue.
+
+    Inputs: the reply text. Outputs: a short Markdown note: size, code blocks and their labels,
+    FILE: and SEARCH lines, and the reply's first lines. Errors: none.
+    """
+    text = response.replace("\r\n", "\n")
+    try:
+        blocks = fenced_blocks(text)
+        block_note = f"{len(blocks)} code block{'s' if len(blocks) != 1 else ''}"
+        labels = [label for _start, label, _content in blocks if label]
+        if labels:
+            block_note += " (" + ", ".join(labels[:6]) + ")"
+    except PatchError as exc:
+        block_note = str(exc).removeprefix("Whole file: ")
+    file_lines = sum(1 for line in text.split("\n") if FILE_LINE_RE.match(line))
+    search_lines = sum(1 for line in text.split("\n") if line.strip() == SEARCH_MARK)
+    head = "\n".join(text.strip("\n").split("\n")[:max_lines])[:max_chars].replace("~~~~", "~~~ ~")
+    return (f"What the reply held: {len(text):,} characters, {block_note}, {file_lines} FILE: "
+            f"line{'s' if file_lines != 1 else ''}, {search_lines} SEARCH line{'s' if search_lines != 1 else ''}"
+            f"{', a diff' if looks_like_diff(text) else ''}. It starts:\n\n~~~~text\n{head}\n~~~~")
+
+
 def git_file_reader(repo: Path, rev: str):
     def read(path: str) -> str | None:
         shown = subprocess.run(
@@ -230,12 +413,22 @@ def git_file_reader(repo: Path, rev: str):
     return read
 
 
-def load_patch(response_path: Path, repo: Path | None = None, rev: str = "HEAD") -> tuple[str, int]:
+def load_patch(response_path: Path, repo: Path | None = None, rev: str = "HEAD",
+               allowed: list[str] | None = None) -> tuple[str, int]:
     try:
         response = response_path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         raise PatchError(f"Cannot read response file: {exc}") from exc
-    if has_edit_blocks(response):
+    if not has_edit_blocks(response) and allowed and not looks_like_diff(response):
+        files = parse_whole_files(response, allowed)
+        if not files:
+            raise PatchError("Whole file: the reply has no edit blocks, no diff and no whole file for "
+                             + ", ".join(allowed) + ". Put each file under its own FILE: line, "
+                             "in one code block.")
+        if repo is None:
+            raise PatchError("Whole file: whole files need the repository to read the base files.")
+        patch = files_to_patch(files, git_file_reader(repo, rev))
+    elif has_edit_blocks(response):
         if repo is None:
             raise PatchError("Edit blocks need the repository to read the base files.")
         edits = parse_edit_blocks(response)
@@ -271,7 +464,9 @@ def main() -> int:
     parser.add_argument("--response", required=True, type=Path, help="DeepSeek/chatbot .response.txt file")
     parser.add_argument("--apply", action="store_true", help="create a branch and apply after validation")
     parser.add_argument("--branch", help="new branch name; required with --apply")
+    parser.add_argument("--files", help="comma-separated FILES list; lets a reply give whole files")
     args = parser.parse_args()
+    allowed = [path.strip() for path in args.files.split(",") if path.strip()] if args.files else None
 
     if args.apply and not args.branch:
         parser.error("--branch is required with --apply")
@@ -280,7 +475,7 @@ def main() -> int:
 
     try:
         root, base = prepare_repo(args.repo)
-        patch, files = load_patch(args.response.expanduser(), root, base)
+        patch, files = load_patch(args.response.expanduser(), root, base, allowed)
         check = subprocess.run(
             ["git", "-C", str(root), "apply", "--check", *APPLY_OPTIONS, "-"],
             input=patch,
@@ -342,7 +537,8 @@ def main() -> int:
         print(f"Patch stopped safely: {exc}", file=sys.stderr)
         # The bridge forwards only "Git diagnostic:" lines; edit-block problems are ours, not Git's.
         if str(exc).startswith(("Edit ", "An edit block", "The last edit block", "No complete edit",
-                                "The edit blocks", "Unsafe edit path", "Expected a unified diff")):
+                                "The edit blocks", "Unsafe edit path", "Expected a unified diff",
+                                "Whole file")):
             print(f"Git diagnostic: {exc}", file=sys.stderr)
         return 2
 
