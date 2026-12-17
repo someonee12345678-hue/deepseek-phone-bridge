@@ -372,6 +372,9 @@ public class MainActivity extends Activity {
     // Qwen paste mode (Micah, 17 Dec 2026): the app never sends to Qwen. It shows each handoff with one
     // tap to copy it and one tap to open Qwen; Micah pastes it himself and hands the answer back.
     private static final int QWEN_PASTE_MAX_CHARS = 36_000;
+    // Stall watchdog (17 Dec 2026): DeepSeek sat on #150 for 50 minutes with no reply and no timeout,
+    // which held #151 behind it. A job that runs this long without finishing is stopped or retried.
+    private static final long JOB_STALL_MS = 15 * 60_000L;
     private static final String[] PROVIDERS = {PROVIDER_DEEPSEEK, PROVIDER_CLAUDE, PROVIDER_QWEN};
     // Each request starts in a brand-new chat, so the reply read back can only be this request's answer
     // (bridge #46, 4 Dec 2026: an old answer left in the open chat was posted as the reply).
@@ -825,6 +828,7 @@ public class MainActivity extends Activity {
         String lastCandidate = "";
         int stableTicks = 0;
         int responseTicks = 0;
+        long jobStartedAt = 0;
         int userMessagesBeforeSend = 0;
         boolean sendAttempted;
         AlertDialog reviewDialog;
@@ -1080,7 +1084,7 @@ public class MainActivity extends Activity {
                 qwenPageGeneration++;
                 qwenModelChecked = false;
             }
-            busy = true; active = job; stableTicks = 0; responseTicks = 0; lastCandidate = ""; userMessagesBeforeSend = 0; sendAttempted = false;
+            busy = true; active = job; jobStartedAt = System.currentTimeMillis(); stableTicks = 0; responseTicks = 0; lastCandidate = ""; userMessagesBeforeSend = 0; sendAttempted = false;
             modelTries = 0; modelReloaded = false; modelReport.setLength(0); surveyed = false;
             if (!getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                     .putString("state_" + job.hash, "processing").commit()) {
@@ -1175,7 +1179,8 @@ public class MainActivity extends Activity {
             if (pasteDialog != null) { pasteDialog.dismiss(); pasteDialog = null; }
             int index = slots.indexOf(this);
             if (slots.size() > 1 && index >= 0) {
-                viewMode = index + 1;
+                // Split view, not Qwen alone: a page shrunk to one pixel may stop working (17 Dec 2026).
+                viewMode = 0;
                 applyViewMode();
                 updateButtons();
             }
@@ -2437,6 +2442,24 @@ public class MainActivity extends Activity {
          * running, reload it with growing gaps (15 s, 30 s, 60 s, then every 2 min). Pause during recent
          * input or a sign-in flow. Return a health line during the pause or after a minute of load trouble.
          */
+        /**
+         * Stop a job that has run JOB_STALL_MS without finishing, so the next one can start. Jobs that
+         * wait on Micah (the DeepSeek review, a Qwen paste) are left alone.
+         */
+        void checkStall(long now) {
+            WatchService.Job job = active;
+            if (!busy || job == null || jobStartedAt == 0 || now - jobStartedAt < JOB_STALL_MS) return;
+            if (reviewDialog != null || waitingForPaste()) return;
+            long minutes = (now - jobStartedAt) / 60_000L;
+            WatchService.recordStop(MainActivity.this, provider + " job " + job.name + " stalled for " + minutes + " min");
+            if (sendAttempted) {
+                stopJob(job, "No finished reply from " + provider + " after " + minutes
+                        + " minutes, so this request was stopped to let the next one start.");
+            } else {
+                holdForRetry(job, provider + " was stuck for " + minutes + " minutes before sending.");
+            }
+        }
+
         String checkPage(long now) {
             if (sitePaused()) return null;
             long elapsed = SystemClock.elapsedRealtime();
@@ -2546,7 +2569,10 @@ public class MainActivity extends Activity {
         for (java.util.Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
             String key = entry.getKey();
             Object value = entry.getValue();
-            if (!key.startsWith("state_") || !("processing".equals(value) || "uncertain".equals(value))) continue;
+            // "send_attempted" too (17 Dec 2026): a request sent just before the app restarted has no page
+            // left to read its reply from, and nothing else ever picks it up again, so it is sent once more.
+            if (!key.startsWith("state_") || !("processing".equals(value) || "uncertain".equals(value)
+                    || "send_attempted".equals(value))) continue;
             String hash = key.substring("state_".length());
             if (isRunningNow(hash)) continue;
             edit.putString(key, "retry_wait").putLong("retry_at_" + hash, now);
@@ -2935,6 +2961,7 @@ public class MainActivity extends Activity {
         List<String> pageLines = new ArrayList<>();
         int pageLevel = BridgeHealth.GREEN;
         int firstPageProblem = -1;
+        for (ChatSlot slot : slots) slot.checkStall(now);
         for (ChatSlot slot : slots) {
             String line = slot.checkPage(now);
             if (line == null) continue;
