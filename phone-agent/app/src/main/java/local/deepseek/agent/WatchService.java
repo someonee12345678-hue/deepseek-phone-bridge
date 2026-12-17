@@ -400,6 +400,21 @@ public final class WatchService extends Service {
         }
     }
 
+    /** Qwen paste mode (17 Dec 2026): a handoff is waiting for Micah to copy into Qwen. */
+    static void notifyHandoffReady(Context context, String name) {
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null) return;
+        Intent open = new Intent(context, MainActivity.class).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        manager.notify(PROMPT_ID, new Notification.Builder(context, PROMPT_CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+                .setContentTitle("Qwen handoff ready to paste")
+                .setContentText("Tap, then Open Qwen: " + name)
+                .setContentIntent(PendingIntent.getActivity(context, 1, open,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE))
+                .setAutoCancel(true).build());
+    }
+
     private Intent openActivity() {
         Intent openApp = new Intent(this, MainActivity.class);
         openApp.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK

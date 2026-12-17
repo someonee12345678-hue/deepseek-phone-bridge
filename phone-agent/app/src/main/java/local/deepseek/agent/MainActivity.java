@@ -2,6 +2,8 @@ package local.deepseek.agent;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
@@ -367,6 +369,9 @@ public class MainActivity extends Activity {
     // Qwen (Alibaba) web chat, added 9 Dec 2026 at Micah's request for Qwen4 coding work.
     // Google sign-in does not work inside an app's WebView, so the hint asks for email sign-in.
     private static final String PROVIDER_QWEN = "Qwen";
+    // Qwen paste mode (Micah, 17 Dec 2026): the app never sends to Qwen. It shows each handoff with one
+    // tap to copy it and one tap to open Qwen; Micah pastes it himself and hands the answer back.
+    private static final int QWEN_PASTE_MAX_CHARS = 36_000;
     private static final String[] PROVIDERS = {PROVIDER_DEEPSEEK, PROVIDER_CLAUDE, PROVIDER_QWEN};
     // Each request starts in a brand-new chat, so the reply read back can only be this request's answer
     // (bridge #46, 4 Dec 2026: an old answer left in the open chat was posted as the reply).
@@ -386,6 +391,7 @@ public class MainActivity extends Activity {
     private LinearLayout webArea;
     private Button secondButton;
     private Button viewButton;
+    private Button qwenPasteButton;
     private int viewMode = 0; // 0 = both shown; 1 = first chatbot large; 2 = second chatbot large
     private final Set<String> completed = new HashSet<>();
     private TextView status;
@@ -532,6 +538,14 @@ public class MainActivity extends Activity {
         root.addView(health, new LinearLayout.LayoutParams(-1, -2));
         root.addView(updateButton, new LinearLayout.LayoutParams(-1, -2));
         root.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+        qwenPasteButton = new Button(this);
+        qwenPasteButton.setText("Qwen handoff waiting: tap to copy, open Qwen or paste the reply");
+        qwenPasteButton.setVisibility(View.GONE);
+        qwenPasteButton.setOnClickListener(v -> {
+            for (ChatSlot slot : slots) if (slot.waitingForPaste()) { slot.showQwenHandoff(slot.active); return; }
+            refreshPasteButton();
+        });
+        root.addView(qwenPasteButton, new LinearLayout.LayoutParams(-1, -2));
         root.addView(status, new LinearLayout.LayoutParams(-1, -2));
         webArea = new LinearLayout(this);
         webArea.setOrientation(LinearLayout.VERTICAL);
@@ -814,6 +828,7 @@ public class MainActivity extends Activity {
         int userMessagesBeforeSend = 0;
         boolean sendAttempted;
         AlertDialog reviewDialog;
+        AlertDialog pasteDialog;
         int modelTries = 0;
         boolean surveyed = false;
         boolean modelReloaded = false;
@@ -841,6 +856,7 @@ public class MainActivity extends Activity {
         String summary() {
             if (sitePaused()) return "";
             if (reviewDialog != null) return "waiting for prompt review";
+            if (waitingForPaste()) return "handoff ready for you to paste in Qwen";
             if (PROVIDER_DEEPSEEK.equals(provider) && System.currentTimeMillis() < ChatPolicy.DEEPSEEK_RESUME_AT)
                 return "suspended until 16 Dec 2026, 21:13 Vancouver time";
             if (busy && active != null) return "working on " + active.name;
@@ -1074,6 +1090,10 @@ public class MainActivity extends Activity {
                 status("Could not save request state. Nothing was sent.");
                 return;
             }
+            if (PROVIDER_QWEN.equals(provider)) {
+                showQwenHandoff(job);
+                return;
+            }
             if (PROVIDER_DEEPSEEK.equals(provider)) {
                 if (ChatPolicy.containsLegalTerms(job.name + "\n" + job.prompt)) {
                     stopJob(job, "DeepSeek cannot receive legal content, including fictional legal matters.");
@@ -1093,6 +1113,105 @@ public class MainActivity extends Activity {
                 return;
             }
             openReviewedJob(job);
+        }
+
+        boolean waitingForPaste() {
+            return PROVIDER_QWEN.equals(provider) && busy && active != null;
+        }
+
+        /**
+         * Qwen paste mode (Micah, 17 Dec 2026): "When I copy-paste your response into Qwen, I am the one
+         * interacting with Qwen." The app writes nothing into Qwen's page and reads no answer from it.
+         * Copy puts the handoff on the clipboard, Open Qwen copies it too and shows Qwen in a new chat,
+         * and Paste reply saves what Micah copied from Qwen as the reply.
+         */
+        void showQwenHandoff(WatchService.Job job) {
+            if (job == null || active != job || !busy) return;
+            if (job.prompt.length() > QWEN_PASTE_MAX_CHARS) {
+                stopJob(job, "Too long for Qwen: " + job.prompt.length() + " characters, and the cap is "
+                        + QWEN_PASTE_MAX_CHARS + ". Nothing was copied.");
+                refreshPasteButton();
+                return;
+            }
+            if (pasteDialog != null) pasteDialog.dismiss();
+            String preview = job.prompt.length() > 1500 ? job.prompt.substring(0, 1500) + "\n…" : job.prompt;
+            AlertDialog dialog = new AlertDialog.Builder(MainActivity.this)
+                    .setTitle("Qwen handoff ready")
+                    .setMessage("Open Qwen copies it and opens a new Qwen chat. Paste it there and send it. "
+                            + "When Qwen answers, tap Copy under the answer, come back and tap Paste reply.\n\n"
+                            + job.name + " · " + job.prompt.length() + " characters\n\n" + preview)
+                    .setPositiveButton("Open Qwen", null)
+                    .setNeutralButton("Copy", null)
+                    .setNegativeButton("Paste reply", null)
+                    .setOnCancelListener(d -> { if (pasteDialog == d) pasteDialog = null; })
+                    .create();
+            dialog.setOnShowListener(d -> {
+                // Copy leaves the dialog open; the other two close it themselves.
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> openQwenForPaste(job));
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> copyHandoff(job));
+                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> pasteReply(job));
+            });
+            pasteDialog = dialog;
+            dialog.show();
+            WatchService.notifyHandoffReady(MainActivity.this, job.name);
+            status("Qwen handoff ready for you to paste: " + job.name);
+            refreshPasteButton();
+        }
+
+        boolean copyHandoff(WatchService.Job job) {
+            ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (clipboard == null) {
+                Toast.makeText(MainActivity.this, "This phone gave no clipboard. Try Copy again.", Toast.LENGTH_LONG).show();
+                return false;
+            }
+            clipboard.setPrimaryClip(ClipData.newPlainText("Qwen handoff", job.prompt));
+            Toast.makeText(MainActivity.this, "Copied " + job.prompt.length() + " characters.", Toast.LENGTH_SHORT).show();
+            return true;
+        }
+
+        void openQwenForPaste(WatchService.Job job) {
+            if (active != job || !busy) return;
+            if (!copyHandoff(job)) return;
+            if (pasteDialog != null) { pasteDialog.dismiss(); pasteDialog = null; }
+            int index = slots.indexOf(this);
+            if (slots.size() > 1 && index >= 0) {
+                viewMode = index + 1;
+                applyViewMode();
+                updateButtons();
+            }
+            if (web == null) return;
+            web.requestFocus();
+            // The same as tapping Qwen's own New chat: a reload would put Qwen back on its default model.
+            web.evaluateJavascript(EMPTY_CHAT_SCRIPT, before -> {
+                if (active != job || web == null || "EMPTY".equals(parseString(before))) return;
+                web.evaluateJavascript(QWEN_NEW_CHAT_SCRIPT, clicked -> {});
+            });
+            Toast.makeText(MainActivity.this, "Long-press Qwen's message box and tap Paste.", Toast.LENGTH_LONG).show();
+            status("Qwen is open. Paste the handoff there; when Qwen answers, copy it and tap the Qwen handoff button.");
+        }
+
+        void pasteReply(WatchService.Job job) {
+            if (active != job || !busy) return;
+            ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            String text = "";
+            ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
+            if (clip != null && clip.getItemCount() > 0) {
+                CharSequence copied = clip.getItemAt(0).coerceToText(MainActivity.this);
+                if (copied != null) text = copied.toString().trim();
+            }
+            if (text.isEmpty()) {
+                Toast.makeText(MainActivity.this, "Nothing copied yet. In Qwen, tap Copy under its answer, then Paste reply.",
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
+            if (text.equals(job.prompt.trim())) {
+                Toast.makeText(MainActivity.this, "That is still the handoff. In Qwen, tap Copy under its answer first.",
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
+            if (pasteDialog != null) { pasteDialog.dismiss(); pasteDialog = null; }
+            finishJob(text);
+            refreshPasteButton();
         }
 
         void rejectReview(WatchService.Job job) {
@@ -2302,6 +2421,10 @@ public class MainActivity extends Activity {
                 reviewDialog.dismiss();
                 reviewDialog = null;
             }
+            if (pasteDialog != null) {
+                pasteDialog.dismiss();
+                pasteDialog = null;
+            }
             if (active != null && busy && !sendAttempted) requeueNow(active.hash);
             busy = false;
             active = null;
@@ -2756,7 +2879,15 @@ public class MainActivity extends Activity {
     }
 
     /** The status line shows the latest app message and, with two chatbots, one line for each. */
+    private void refreshPasteButton() {
+        if (qwenPasteButton == null) return;
+        boolean waiting = false;
+        for (ChatSlot slot : slots) waiting |= slot.waitingForPaste();
+        qwenPasteButton.setVisibility(waiting ? View.VISIBLE : View.GONE);
+    }
+
     private void refreshStatus() {
+        refreshPasteButton();
         if (status == null) return;
         StringBuilder text = new StringBuilder(generalStatus);
         for (ChatSlot slot : slots) {
