@@ -1,0 +1,53 @@
+"""Qwen paste mode (Micah, 17 Dec 2026): the Folder Agent never sends to Qwen itself.
+
+A Qwen job shows a handoff with Open Qwen (copies it and shows Qwen in a new chat), Copy, and
+Paste reply (saves what Micah copied from Qwen). The JVM can't run the Activity, so this test
+reads the app's Java source to keep Qwen jobs off the automatic send path.
+"""
+import re
+import unittest
+from pathlib import Path
+
+MAIN = (Path(__file__).resolve().parent / "phone-agent" / "app" / "src" / "main" / "java"
+        / "local" / "deepseek" / "agent" / "MainActivity.java")
+
+
+def method(source: str, name: str) -> str:
+    start = re.search(r"\n\s+\S[^\n]*\b" + name + r"\([^)]*\)\s*\{", source)
+    assert start, name
+    depth, i = 0, start.end() - 1
+    while True:
+        if source[i] == "{":
+            depth += 1
+        elif source[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start.start():i + 1]
+        i += 1
+
+
+class QwenPasteModeTest(unittest.TestCase):
+    source = MAIN.read_text(encoding="utf-8")
+
+    def test_qwen_jobs_go_to_the_handoff_before_any_send(self):
+        begin = method(self.source, "beginJob")
+        handoff = begin.index("showQwenHandoff(job)")
+        self.assertLess(handoff, begin.index("openReviewedJob(job)"))
+        self.assertIn("PROVIDER_QWEN.equals(provider)", begin[begin.rindex("if", 0, handoff):handoff])
+
+    def test_paste_mode_never_types_into_or_reads_from_qwen(self):
+        for name in ("showQwenHandoff", "copyHandoff", "openQwenForPaste", "pasteReply"):
+            body = method(self.source, name)
+            for banned in ("submitJob", "openReviewedJob", "openJobChat", "readAssistantScript",
+                           "readStateScript", "replyTick", "ensureQwenModel"):
+                self.assertNotIn(banned, body, f"{name} must not call {banned}")
+        scripts = re.findall(r"evaluateJavascript\((\w+)", method(self.source, "openQwenForPaste"))
+        self.assertEqual(sorted(set(scripts)), ["EMPTY_CHAT_SCRIPT", "QWEN_NEW_CHAT_SCRIPT"])
+
+    def test_handoff_keeps_the_character_cap(self):
+        self.assertIn("QWEN_PASTE_MAX_CHARS = 36_000", self.source)
+        self.assertIn("job.prompt.length() > QWEN_PASTE_MAX_CHARS", method(self.source, "showQwenHandoff"))
+
+
+if __name__ == "__main__":
+    unittest.main()
