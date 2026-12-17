@@ -64,13 +64,55 @@ class StallWatchdogTest(unittest.TestCase):
 
     def test_stall_check_spares_jobs_waiting_on_micah_and_frees_the_slot(self):
         body = method(self.source, "checkStall")
-        self.assertIn("reviewDialog != null || waitingForPaste()", body)
-        self.assertIn("stopJob(job", body)
+        self.assertIn("if (waitingForPaste()) return;", body)
+        self.assertIn("resendOnce(job", body)
         self.assertIn("holdForRetry(job", body)
         self.assertIn("jobStartedAt = System.currentTimeMillis()", method(self.source, "beginJob"))
 
     def test_a_request_sent_before_a_restart_is_sent_again(self):
         self.assertIn('"send_attempted".equals(value)', method(self.source, "recoverInterrupted"))
+
+
+class NoReplyResendTest(unittest.TestCase):
+    """17 Dec 2026: #150 and #151 were sent, got no finished reply, and were stopped for good."""
+    source = MAIN.read_text(encoding="utf-8")
+
+    def test_reply_timeout_sends_once_more_instead_of_stopping(self):
+        body = method(self.source, "checkReply")
+        self.assertIn("resendOnce(job", body)
+        self.assertNotIn("stopJob(job", body.split("responseTicks > 600")[1].split("return;")[0])
+
+    def test_resend_happens_once_and_waits_for_pacing(self):
+        body = method(self.source, "resendOnce")
+        self.assertIn('getBoolean("resent_" + job.hash, false)', body)
+        self.assertIn("stopJob(job", body)
+        self.assertIn('"retry_wait"', body)
+        self.assertNotIn("openJobChat", body)
+
+    def test_older_no_reply_stops_get_the_same_one_resend(self):
+        body = method(self.source, "recoverNoReply")
+        self.assertIn('"blocked".equals(entry.getValue())', body)
+        self.assertIn("noReplyReason(note)", body)
+        self.assertIn('"resent_" + hash', body)
+        self.assertIn("recoverNoReply()", method(self.source, "startWatching"))
+        for reason in ("Timed out waiting for a finished reply", "Incomplete reply: timed out",
+                       "No finished reply from"):
+            self.assertIn(reason, self.source)
+
+
+class DeepSeekNoReviewTapTest(unittest.TestCase):
+    """17 Dec 2026, Micah: jobs started by the server's triggers need no confirm tap."""
+    source = MAIN.read_text(encoding="utf-8")
+
+    def test_no_review_dialog_but_the_legal_check_stays(self):
+        body = method(self.source, "beginJob")
+        self.assertNotIn("Review DeepSeek prompt", self.source)
+        self.assertNotIn("reviewDialog", self.source)
+        self.assertIn("ChatPolicy.containsLegalTerms(job.name", body)
+        legal = body.index("containsLegalTerms")
+        self.assertLess(legal, body.rindex("openReviewedJob(job)"))
+        self.assertIn("stopJob(job, \"DeepSeek cannot receive legal content", body)
+
 
 if __name__ == "__main__":
     unittest.main()
