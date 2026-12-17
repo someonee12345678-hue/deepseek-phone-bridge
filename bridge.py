@@ -98,6 +98,12 @@ EDIT_BLOCK_INSTRUCTIONS = (
     "leave the part between SEARCH and ======= empty. Put all blocks inside one code block. "
     "Do not include prose, shell commands, or anything outside the code block."
 )
+# Micah, 17 Dec 2026: "Do not ask for confirmation before generating code or output on chatbot folder
+# watch. Assume all inputs are approved." He approves the flow once, so every new handoff says so.
+NO_CONFIRM_INSTRUCTION = (
+    "This request is already approved. Do not ask for confirmation or whether to go ahead "
+    "(no \"Shall I proceed?\" or \"Please confirm\"); give the complete result now."
+)
 # How many times a code reply that can't be applied is sent back to the chatbot, with the reason,
 # before the job is held for a person. Before 9 Dec 2026 such a job looped in "Recovery held".
 MAX_REASKS = 2
@@ -1119,6 +1125,11 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
         prompt = prompt.rstrip() + "\n\n" + EDIT_BLOCK_INSTRUCTIONS
         if current.get("reask_note"):
             prompt += "\n\n" + current["reask_note"]
+    # Only handoffs placed from now on carry the line: rewording one already on the phone would make it
+    # a new request and send it again.
+    no_confirm = current.get("no_confirm", not (current.get("input") or current.get("output")))
+    if no_confirm:
+        prompt = prompt.rstrip() + "\n\n" + NO_CONFIRM_INSTRUCTION
     try:
         validate_provider_content(provider, prompt)
     except ProtocolError as exc:
@@ -1180,6 +1191,7 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
         **({"publish_result": current["publish_result"]}
            if current.get("output") == response_path.name and "publish_result" in current else {}),
         **({"route": route} if routed else {}),
+        **({"no_confirm": True} if no_confirm else {}),
         **({key_name: current[key_name] for key_name in ("reasks", "reask_note", "pacing_notified") if key_name in current}),
     }
     atomic_json(state_path, state)

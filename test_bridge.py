@@ -257,7 +257,7 @@ class RoutingTests(unittest.TestCase):
                 bridge.process_issue(issue, QUEUE, "owner", root / "in", root / "out",
                                      None, state, root / "state.json")
                 saved = (root / "in" / bridge.make_input_name(901)).read_text(encoding="utf-8")
-                self.assertEqual(saved, f"PHONE-CHAT-PROVIDER: Qwen\n\n{expected}\n")
+                self.assertEqual(saved, f"PHONE-CHAT-PROVIDER: Qwen\n\n{expected}\n\n{bridge.NO_CONFIRM_INSTRUCTION}\n")
 
     def test_universal_text_job_routes_from_any_authorized_bot(self):
         job = job_protocol.parse_generic_job(
@@ -324,7 +324,9 @@ class RoutingTests(unittest.TestCase):
             bridge.process_issue(issue, QUEUE, "owner", root / "in", root / "out",
                                  None, state, state_path)
             saved = (root / "in" / bridge.make_input_name(901)).read_text(encoding="utf-8")
-            self.assertEqual(saved, "PHONE-CHAT-PROVIDER: DeepSeek\n\nAnswer using synthetic data.\n")
+            self.assertEqual(saved, "PHONE-CHAT-PROVIDER: DeepSeek\n\nAnswer using synthetic data.\n\n"
+                             + bridge.NO_CONFIRM_INSTRUCTION + "\n")
+            self.assertTrue(state["jobs"]["901"]["no_confirm"])
             self.assertEqual(state["jobs"]["901"]["status"], "waiting_for_phone_reply")
 
     def test_opencode_repo_is_an_allowed_code_target(self):
@@ -742,3 +744,17 @@ class RoutingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoConfirmInstructionTests(unittest.TestCase):
+    """Micah, 17 Dec 2026: the chatbots must never stop to ask before giving the result."""
+
+    def test_text_is_plain_and_passes_the_deepseek_content_check(self):
+        self.assertIn("Shall I proceed?", bridge.NO_CONFIRM_INSTRUCTION)
+        self.assertNotIn("bot", bridge.NO_CONFIRM_INSTRUCTION.lower())
+        bridge.validate_provider_content("DeepSeek", bridge.NO_CONFIRM_INSTRUCTION)
+
+    def test_a_handoff_already_on_the_phone_keeps_its_wording(self):
+        source = Path(bridge.__file__).read_text(encoding="utf-8")
+        self.assertIn('current.get("no_confirm", not (current.get("input") or current.get("output")))', source)
+
