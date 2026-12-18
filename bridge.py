@@ -60,7 +60,9 @@ POLL_BACKOFF_MAX_SECONDS = 300
 PACING_LIMITS = {"min_gap_minutes": (5, 1, 120), "per_hour": (6, 1, 30), "per_day": (30, 1, 200)}
 HANDOFF_INTERVAL_SECONDS = PACING_LIMITS["min_gap_minutes"][0] * 60
 CHAT_PROVIDERS = ("Claude", "DeepSeek", "Qwen")
-DEEPSEEK_RESUME_AT = 1797484380  # 16 Dec 2026, 21:13 Vancouver, later reading (UTC-8): 17 Dec 05:13 UTC
+DEEPSEEK_RESUME_AT = 1798154040  # 24 Dec 2026, 15:14 Vancouver (23:14 UTC). The account was
+# suspended on 17 Dec 2026 for a user-policy violation. The previous value (17 Dec 05:13 UTC) had
+# already lapsed, so DeepSeek jobs were being released again while the account was banned.
 # Heartbeat for the Folder Agent's red / amber / green bar (5 Dec 2026). Written into the shared
 # folder after every GitHub check. It is not a .txt file, so the app never takes it as a prompt.
 STATUS_FILE = "bridge-status.json"
