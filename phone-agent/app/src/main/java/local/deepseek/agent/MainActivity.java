@@ -384,6 +384,8 @@ public class MainActivity extends Activity {
     // went away, so the app waited 12 minutes and timed out. If the answer text has not changed for
     // about 30 seconds, treat it as finished even when such a control is still on the page.
     private static final int STEADY_ANSWER_TICKS = 25;
+    /** 500 checks of 1.2 seconds: ten minutes with the chat page off screen before asking to open the app. */
+    private static final int HIDDEN_NOTICE_TICKS = 500;
 
     // Two chatbots at once (9 Dec 2026). Micah: "both programs run at same time ... toggle to switch
     // ... the top feedback ... giving feedback for both". Each chatbot is a ChatSlot with its own page,
@@ -1212,9 +1214,27 @@ public class MainActivity extends Activity {
                         Toast.LENGTH_LONG).show();
                 return;
             }
+            if (asksForCode(job) && !looksLikeCodeAnswer(text)) {
+                // 18 Dec 2026: jobs 538-540 got "UCLRCDE tests" and a chat message as their replies because
+                // the clipboard held something else. A code job keeps waiting until Qwen's code answer is pasted.
+                showWrongPaste(text);
+                return;
+            }
             if (pasteDialog != null) { pasteDialog.dismiss(); pasteDialog = null; }
             finishJob(text);
             refreshPasteButton();
+        }
+
+        void showWrongPaste(String text) {
+            String start = text.length() > 160 ? text.substring(0, 160) + "..." : text;
+            new AlertDialog.Builder(MainActivity.this)
+                    .setTitle("That copied text is not Qwen's code answer")
+                    .setMessage("You copied " + text.length() + " characters that start:\n\n" + start
+                            + "\n\nThis job needs Qwen's whole answer with its FILE: lines and code blocks. "
+                            + "In Qwen, tap Copy under the answer itself, then tap Paste reply again. The job is still waiting.")
+                    .setPositiveButton("OK", null)
+                    .show();
+            status("Paste refused: the copied text is not a code answer. Copy Qwen's whole answer and tap Paste reply again.");
         }
 
         void openReviewedJob(WatchService.Job job) {
@@ -1528,6 +1548,12 @@ public class MainActivity extends Activity {
                 jobStartedAt += 1200;
                 if (hiddenTicks++ % 50 == 0) {
                     status("Waiting for " + provider + "'s reply. Its page is off screen, so the wait clock is paused until the Folder Agent is open.");
+                }
+                if (hiddenTicks == HIDDEN_NOTICE_TICKS) {
+                    // #159 (17 Dec 2026) waited hours with its page off screen and no one was told.
+                    WatchService.notifyReplyWaiting(MainActivity.this, provider, job.name);
+                    WatchService.recordStop(MainActivity.this, provider + " job " + job.name
+                            + " waiting with its page off screen for 10 min; asked to open the Folder Agent");
                 }
             }
             boolean code = isCodeJob(job);
@@ -2555,6 +2581,23 @@ public class MainActivity extends Activity {
 
     private boolean isCodeJob(WatchService.Job job) {
         return job.prompt.endsWith("Do not include prose, shell commands, or anything outside the diff block.");
+    }
+
+    /** True when the handoff asks for code back: a diff, edit blocks or whole files. */
+    static boolean asksForCode(WatchService.Job job) {
+        String prompt = job.prompt;
+        return prompt.endsWith("Do not include prose, shell commands, or anything outside the diff block.")
+                || prompt.contains("Reply with whole files.")
+                || prompt.contains("Reply with edit blocks only.");
+    }
+
+    /** A code answer has a code block, a FILE: line, an edit block or a diff; plain chat text has none. */
+    static boolean looksLikeCodeAnswer(String text) {
+        return text.contains("```") || text.contains("~~~")
+                || java.util.regex.Pattern.compile("(?m)^\\s*FILE:\\s*\\S").matcher(text).find()
+                || text.contains("<<<<<<< SEARCH")
+                || text.contains("diff --git")
+                || java.util.regex.Pattern.compile("(?m)^--- (a/|/dev/null)").matcher(text).find();
     }
 
     private String readAssistantScript() {

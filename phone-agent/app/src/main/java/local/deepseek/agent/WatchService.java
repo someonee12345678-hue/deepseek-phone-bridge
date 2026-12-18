@@ -43,6 +43,7 @@ public final class WatchService extends Service {
     // Bot access to Termux (6 Dec 2026): a notification each time the runner grants a bot access, with its reason.
     private static final String ACCESS_CHANNEL = "bot_access";
     private static final int ACCESS_ID = 4104;
+    private static final int WAITING_ID = 4105;
     private int lastHealthLevel = -1;
     private String lastHealthText = "";
     private static WeakReference<MainActivity> activity = new WeakReference<>(null);
@@ -411,6 +412,20 @@ public final class WatchService extends Service {
                 .setContentTitle("Qwen handoff ready to paste")
                 .setContentText("Tap, then Open Qwen: " + name)
                 .setContentIntent(PendingIntent.getActivity(context, 1, open,
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE))
+                .setAutoCancel(true).build());
+    }
+
+    static void notifyReplyWaiting(Context context, String provider, String name) {
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null) return;
+        Intent open = new Intent(context, MainActivity.class).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        manager.notify(WAITING_ID, new Notification.Builder(context, PROMPT_CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_notify_sync_noanim)
+                .setContentTitle(provider + " reply waiting")
+                .setContentText("Open the Folder Agent so it can read the reply: " + name)
+                .setContentIntent(PendingIntent.getActivity(context, 2, open,
                         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE))
                 .setAutoCancel(true).build());
     }
