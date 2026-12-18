@@ -176,6 +176,10 @@ class RoutingTests(unittest.TestCase):
             self.assertTrue(submit(1, "DeepSeek", now + 1))
             self.assertTrue(submit(2, "Qwen", now + 1))
             self.assertFalse(submit(3, "DeepSeek", now + bridge.HANDOFF_INTERVAL_SECONDS - 1))
+            # One in flight per chatbot (17 Dec 2026): #1 was never answered, so it still holds the
+            # DeepSeek lease and the pacing gap alone does not release #3.
+            self.assertFalse(submit(3, "DeepSeek", now + bridge.HANDOFF_INTERVAL_SECONDS))
+            bridge.drop_lease(root, "DeepSeek", 1)
             self.assertTrue(submit(3, "DeepSeek", now + bridge.HANDOFF_INTERVAL_SECONDS))
 
     def test_prompt_over_the_provider_cap_is_stopped_before_handoff(self):

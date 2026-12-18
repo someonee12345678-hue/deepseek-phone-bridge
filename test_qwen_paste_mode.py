@@ -212,7 +212,23 @@ class PasteCheckTest(unittest.TestCase):
 
     def test_version_bumped(self):
         gradle = (MAIN.parents[6] / "build.gradle").read_text(encoding="utf-8")
-        self.assertGreaterEqual(int(re.search(r"versionCode (\d+)", gradle).group(1)), 48)
+        self.assertGreaterEqual(int(re.search(r"versionCode (\d+)", gradle).group(1)), 49)
+
+
+class DeepSeekHoldTest(unittest.TestCase):
+    """18 Dec 2026: DeepSeek suspended Micah's account. The app holds DeepSeek at least as long as the bridge."""
+
+    def test_app_lock_is_not_earlier_than_the_bridge_lock(self):
+        policy = (MAIN.parent / "ChatPolicy.java").read_text(encoding="utf-8")
+        app = int(re.search(r"DEEPSEEK_RESUME_AT = (\d+)L;", policy).group(1))
+        bridge = (Path(__file__).resolve().parent / "bridge.py").read_text(encoding="utf-8")
+        server = int(re.search(r"^DEEPSEEK_RESUME_AT = (\d+)", bridge, re.M).group(1))
+        self.assertGreaterEqual(app, server * 1000)
+        self.assertGreaterEqual(app, 1798154040000)
+
+    def test_app_pacing_uses_the_lock_for_every_deepseek_send(self):
+        policy = (MAIN.parent / "ChatPolicy.java").read_text(encoding="utf-8")
+        self.assertIn('"DeepSeek".equals(provider) ? Math.max(now, DEEPSEEK_RESUME_AT) : now', policy)
 
 
 if __name__ == "__main__":

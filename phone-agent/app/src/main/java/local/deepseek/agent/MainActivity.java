@@ -868,7 +868,7 @@ public class MainActivity extends Activity {
             if (sitePaused()) return "";
             if (waitingForPaste()) return "handoff ready for you to paste in Qwen";
             if (PROVIDER_DEEPSEEK.equals(provider) && System.currentTimeMillis() < ChatPolicy.DEEPSEEK_RESUME_AT)
-                return "suspended until 16 Dec 2026, 21:13 Vancouver time";
+                return "suspended until 24 Dec 2026, 15:14 Vancouver time";
             if (busy && active != null) return "working on " + active.name;
             if (web == null || !pageReady) return "page loading";
             return running ? "ready, waiting for a prompt" : "ready (watching paused)";
