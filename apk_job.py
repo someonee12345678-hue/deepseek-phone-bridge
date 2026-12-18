@@ -56,12 +56,24 @@ def build_body(commit):
 def requested_commit(body):
     """The commit a build request asks for, or None when the text is not a version 2 request.
 
+    The request must be the first line, on its own, exactly. Anything after it is
+    ignored, so a footer some clients staple to an issue body (a horizontal rule
+    and an attribution line) no longer makes a valid request unreadable. A second
+    marker anywhere in the body is refused instead of guessed at: one issue asks
+    for one build.
+
     Inputs: body, the issue body.
     Outputs: the 40-character commit, or None.
     Errors: none.
     """
-    match = BUILD_BODY_RE.fullmatch((body or "").strip())
-    return match[1] if match else None
+    text = (body or "").strip()
+    if not text:
+        return None
+    first, _, rest = text.partition("\n")
+    match = BUILD_BODY_RE.fullmatch(first.strip())
+    if not match or BUILD_BODY_PREFIX in rest:
+        return None
+    return match[1]
 
 
 class ApkBuildError(RuntimeError):
