@@ -18,7 +18,8 @@ public final class ChatPolicyTest {
     }
 
     private static void checkPacing() {
-        long resume = at("2026-12-16T21:13:00");
+        long resume = at("2026-12-24T15:14:00");  // DeepSeek account suspension, 18 Dec 2026 (was 16 Dec 21:13)
+        check(resume == ChatPolicy.DEEPSEEK_RESUME_AT, "DeepSeek hold matches 24 Dec 15:14 Vancouver");
         ZoneId fallback = ChatPolicy.pacingZone("invalid/zone");
         check(fallback.equals(ZoneOffset.ofHours(-8)), "fixed UTC-8 fallback");
         check(window("DeepSeek", List.of(), null, 0, resume - 1, fallback).nextAt == resume, "DeepSeek suspension");
