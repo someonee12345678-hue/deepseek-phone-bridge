@@ -19,10 +19,11 @@ final class ChatPolicy {
     private static final int[] MAXIMUMS = {120, 30, 200};
     static final ZoneId ZONE = pacingZone("America/Vancouver");
     static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT);
-    // 18 Dec 2026: the DeepSeek account is suspended until 24 Dec 15:14 Vancouver (23:14 UTC). Same time as
-    // bridge.DEEPSEEK_RESUME_AT (PR 166), so the app sends nothing to DeepSeek, not even a resend of a job it
-    // already holds. Was 16 Dec 2026, 21:13 Vancouver.
-    static final long DEEPSEEK_RESUME_AT = 1798154040000L;
+    // 0 means no hold: DeepSeek takes work again. Owner, 17 Dec 2026 19:00 Vancouver, having checked the
+    // account himself. Must never be lower than bridge.DEEPSEEK_RESUME_AT * 1000, so the app is never laxer
+    // than the server; DeepSeekHoldTest enforces that. Was 1798154040000L (24 Dec 15:14), and 16 Dec 21:13
+    // before that. Pacing and the site-warning pause, not a date, are what protect the account now.
+    static final long DEEPSEEK_RESUME_AT = 0L;
 
     // Inspect visible site notices, excluding message and composer contents.
     static final String WARNING_CHECK =

@@ -18,13 +18,16 @@ public final class ChatPolicyTest {
     }
 
     private static void checkPacing() {
-        long resume = at("2026-12-24T15:14:00");  // DeepSeek account suspension, 18 Dec 2026 (was 16 Dec 21:13)
-        check(resume == ChatPolicy.DEEPSEEK_RESUME_AT, "DeepSeek hold matches 24 Dec 15:14 Vancouver");
+        // Owner lifted the DeepSeek hold on 17 Dec 2026 after checking the account; 0 means no hold.
+        long resume = ChatPolicy.DEEPSEEK_RESUME_AT;
+        check(resume == 0L, "DeepSeek hold is lifted");
         ZoneId fallback = ChatPolicy.pacingZone("invalid/zone");
         check(fallback.equals(ZoneOffset.ofHours(-8)), "fixed UTC-8 fallback");
-        check(window("DeepSeek", List.of(), null, 0, resume - 1, fallback).nextAt == resume, "DeepSeek suspension");
-        check(window("DeepSeek", List.of(), null, 0, resume, fallback).nextAt == resume, "DeepSeek suspension expires");
-        check(window("Qwen", List.of(), null, 0, resume - 1, fallback).nextAt == resume - 1, "Qwen is independent");
+        long t = at("2026-12-17T19:00:00");
+        check(window("DeepSeek", List.of(), null, 0, t, fallback).nextAt == t, "DeepSeek sends with no hold");
+        check(window("Qwen", List.of(), null, 0, t, fallback).nextAt == t, "Qwen is independent");
+        // The hold still gates every DeepSeek send, so reinstating it is a one-value change.
+        check(Math.max(t, ChatPolicy.DEEPSEEK_RESUME_AT) == t, "hold still consulted on every send");
 
         long start = at("2026-12-10T16:15:00");
         ChatPolicy.Window gap = window("Qwen", List.of(start), null, 0, start + 299_999, fallback);

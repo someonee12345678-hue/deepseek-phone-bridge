@@ -216,7 +216,12 @@ class PasteCheckTest(unittest.TestCase):
 
 
 class DeepSeekHoldTest(unittest.TestCase):
-    """18 Dec 2026: DeepSeek suspended Micah's account. The app holds DeepSeek at least as long as the bridge."""
+    """The app must never let DeepSeek work through earlier than the bridge does.
+
+    The hold is 0 while the Owner has DeepSeek running (17 Dec 2026). The fixed 24 Dec floor that
+    used to be asserted here is gone with it; what must never break is the pairing, so a hold
+    reinstated on the server can never be undercut by a stale app, in either direction.
+    """
 
     def test_app_lock_is_not_earlier_than_the_bridge_lock(self):
         policy = (MAIN.parent / "ChatPolicy.java").read_text(encoding="utf-8")
@@ -224,7 +229,12 @@ class DeepSeekHoldTest(unittest.TestCase):
         bridge = (Path(__file__).resolve().parent / "bridge.py").read_text(encoding="utf-8")
         server = int(re.search(r"^DEEPSEEK_RESUME_AT = (\d+)", bridge, re.M).group(1))
         self.assertGreaterEqual(app, server * 1000)
-        self.assertGreaterEqual(app, 1798154040000)
+
+    def test_the_hold_mechanism_is_still_wired_up_even_at_zero(self):
+        """A hold of 0 must not mean the hold was deleted. Both sides still consult it."""
+        bridge = (Path(__file__).resolve().parent / "bridge.py").read_text(encoding="utf-8")
+        self.assertIn("DEEPSEEK_RESUME_AT if provider == \"DeepSeek\" else now", bridge)
+        self.assertIn("provider == \"DeepSeek\" and now < DEEPSEEK_RESUME_AT", bridge)
 
     def test_app_pacing_uses_the_lock_for_every_deepseek_send(self):
         policy = (MAIN.parent / "ChatPolicy.java").read_text(encoding="utf-8")
