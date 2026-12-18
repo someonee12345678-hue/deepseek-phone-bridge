@@ -145,5 +145,66 @@ class DeepSeekNoReviewTapTest(unittest.TestCase):
         self.assertIn("stopJob(job, \"DeepSeek cannot receive legal content", body)
 
 
+class PasteCheckTest(unittest.TestCase):
+    """0.8.1 (18 Dec 2026): jobs 538-540 got the wrong clipboard text ("UCLRCDE tests" and a chat
+    message) as their replies. Paste reply now keeps a code job waiting unless the copied text is a
+    code answer, and shows Micah what was copied."""
+    source = MAIN.read_text(encoding="utf-8")
+    watch = (MAIN.parent / "WatchService.java").read_text(encoding="utf-8")
+
+    @staticmethod
+    def looks_like_code(text: str) -> bool:
+        # Same tests as MainActivity.looksLikeCodeAnswer.
+        return ("```" in text or "~~~" in text or re.search(r"(?m)^\s*FILE:\s*\S", text) is not None
+                or "<<<<<<< SEARCH" in text or "diff --git" in text
+                or re.search(r"(?m)^--- (a/|/dev/null)", text) is not None)
+
+    def test_paste_checks_code_jobs_before_saving(self):
+        body = method(self.source, "pasteReply")
+        check = body.index("asksForCode(job) && !looksLikeCodeAnswer(text)")
+        self.assertLess(check, body.index("finishJob(text)"))
+        self.assertIn("showWrongPaste(text)", body[check:body.index("finishJob(text)")])
+        self.assertIn("return;", body[check:body.index("finishJob(text)")])
+
+    def test_wrong_paste_shows_what_was_copied_and_does_not_finish(self):
+        body = method(self.source, "showWrongPaste")
+        self.assertIn("text.substring(0, 160)", body)
+        self.assertIn("text.length()", body)
+        self.assertNotIn("finishJob", body)
+
+    def test_code_requests_cover_every_bridge_format(self):
+        body = method(self.source, "asksForCode")
+        for phrase in ("Reply with whole files.", "Reply with edit blocks only.", "outside the diff block."):
+            self.assertIn(phrase, body)
+        bridge = (Path(__file__).resolve().parent / "bridge.py").read_text(encoding="utf-8")
+        self.assertIn('"Reply with whole files.', bridge)
+        self.assertIn('"Reply with edit blocks only.', bridge)
+
+    def test_code_answer_tokens_match_the_java_check(self):
+        body = method(self.source, "looksLikeCodeAnswer")
+        for token in ('"```"', '"~~~"', "FILE:", '"<<<<<<< SEARCH"', '"diff --git"', "--- (a/|/dev/null)"):
+            self.assertIn(token, body)
+
+    def test_the_wrong_pastes_are_refused_and_real_answers_pass(self):
+        self.assertFalse(self.looks_like_code("UCLRCDE tests"))
+        self.assertFalse(self.looks_like_code(
+            "Got it. DeepSeek jobs will start from the server triggers, with no confirm tap."))
+        self.assertTrue(self.looks_like_code("FILE: src/a.py\n```python\nprint(1)\n```"))
+        self.assertTrue(self.looks_like_code("FILE: a.py\n<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE"))
+        self.assertTrue(self.looks_like_code("diff --git a/x b/x\n--- a/x\n+++ b/x"))
+
+    def test_long_hidden_wait_notifies_once(self):
+        body = method(self.source, "checkReply")
+        self.assertIn("hiddenTicks == HIDDEN_NOTICE_TICKS", body)
+        self.assertIn("WatchService.notifyReplyWaiting(", body)
+        self.assertRegex(self.source, r"HIDDEN_NOTICE_TICKS = 500;")
+        self.assertIn("static void notifyReplyWaiting(", self.watch)
+        self.assertIn("WAITING_ID = 4105", self.watch)
+
+    def test_version_bumped(self):
+        gradle = (MAIN.parents[6] / "build.gradle").read_text(encoding="utf-8")
+        self.assertGreaterEqual(int(re.search(r"versionCode (\d+)", gradle).group(1)), 48)
+
+
 if __name__ == "__main__":
     unittest.main()
