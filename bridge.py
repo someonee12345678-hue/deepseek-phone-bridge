@@ -62,9 +62,15 @@ POLL_BACKOFF_MAX_SECONDS = 300
 PACING_LIMITS = {"min_gap_minutes": (15, 1, 120), "per_hour": (3, 1, 30), "per_day": (12, 1, 200)}
 HANDOFF_INTERVAL_SECONDS = PACING_LIMITS["min_gap_minutes"][0] * 60
 CHAT_PROVIDERS = ("Claude", "DeepSeek", "Qwen")
-DEEPSEEK_RESUME_AT = 1798154040  # 24 Dec 2026, 15:14 Vancouver (23:14 UTC). The account was
-# suspended on 17 Dec 2026 for a user-policy violation. The previous value (17 Dec 05:13 UTC) had
-# already lapsed, so DeepSeek jobs were being released again while the account was banned.
+# 0 means no hold: DeepSeek takes work again. Owner, 17 Dec 2026 19:00 Vancouver: "Deepseek is
+# working fix the system or update it". He checked the account himself; resuming is his call
+# (AGENTS.md rule 3). History: held to 16 Dec 21:13 after the 9 Dec suspension, then to 24 Dec
+# 15:14 after the 17 Dec one (PR 166). Both lapsed or were lifted. What keeps the account safe is
+# no longer a date but PACING_LIMITS above and the site-warning pause in the app: the first
+# suspension, limit, CAPTCHA or "unusual activity" notice stops the lane and only the Owner
+# restarts it. To reinstate a hold, set this to an epoch in seconds and raise the app's copy in
+# ChatPolicy.DEEPSEEK_RESUME_AT to the same instant in milliseconds; a test enforces that pairing.
+DEEPSEEK_RESUME_AT = 0
 # Heartbeat for the Folder Agent's red / amber / green bar (5 Dec 2026). Written into the shared
 # folder after every GitHub check. It is not a .txt file, so the app never takes it as a prompt.
 STATUS_FILE = "bridge-status.json"
