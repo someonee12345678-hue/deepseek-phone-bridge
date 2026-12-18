@@ -2,3 +2,7 @@
 phone-agent/.gradle/
 phone-agent/build/
 phone-agent/app/build/
+
+# Python byte-code (regenerated; caused merge conflicts between PRs)
+__pycache__/
+*.pyc

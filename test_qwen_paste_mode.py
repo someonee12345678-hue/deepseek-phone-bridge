@@ -77,23 +77,33 @@ class NoReplyResendTest(unittest.TestCase):
     """17 Dec 2026: #150 and #151 were sent, got no finished reply, and were stopped for good."""
     source = MAIN.read_text(encoding="utf-8")
 
-    def test_reply_timeout_sends_once_more_instead_of_stopping(self):
+    def test_reply_timeout_goes_through_the_no_resend_path(self):
         body = method(self.source, "checkReply")
         self.assertIn("resendOnce(job", body)
         self.assertNotIn("stopJob(job", body.split("responseTicks > 600")[1].split("return;")[0])
 
-    def test_resend_happens_once_and_waits_for_pacing(self):
+    def test_a_stalled_job_is_stopped_never_sent_again(self):
+        """17 Dec 2026, after the suspension: no path sends a job a second time by itself."""
         body = method(self.source, "resendOnce")
-        self.assertIn('getBoolean("resent_" + job.hash, false)', body)
         self.assertIn("stopJob(job", body)
-        self.assertIn('"retry_wait"', body)
+        self.assertNotIn('"retry_wait"', body)
+        self.assertNotIn('putBoolean("resent_" + job.hash, true)', body)
         self.assertNotIn("openJobChat", body)
 
-    def test_older_no_reply_stops_get_the_same_one_resend(self):
+    def test_no_automatic_retry_schedule_remains(self):
+        self.assertNotIn("AUTO_RETRY_DELAYS_MS", self.source)
+        self.assertNotIn("SLOW_RETRY_LIMIT", self.source)
+        self.assertNotIn("SLOW_RETRY_MS", self.source)
+        body = method(self.source, "holdForRetry")
+        self.assertNotIn('"retry_wait"', body)
+        self.assertIn("never sends a job again by itself", body)
+
+    def test_start_up_never_requeues_old_jobs(self):
+        """0.8.0 swept every blocked job to retry_wait at start-up; that is what fired a backlog."""
         body = method(self.source, "recoverNoReply")
-        self.assertIn('"blocked".equals(entry.getValue())', body)
-        self.assertIn("noReplyReason(note)", body)
-        self.assertIn('"resent_" + hash', body)
+        self.assertIn("return 0;", body)
+        self.assertNotIn('"retry_wait"', body)
+        self.assertNotIn('"resent_" + hash', body)
         self.assertIn("recoverNoReply()", method(self.source, "startWatching"))
         for reason in ("Timed out waiting for a finished reply", "Incomplete reply: timed out",
                        "No finished reply from"):
@@ -124,11 +134,10 @@ class PageOffScreenTest(unittest.TestCase):
         self.assertIn("|| working", body)
         self.assertIn("applyViewMode()", method(self.source, "refreshStatus"))
 
-    def test_older_no_reply_stops_get_one_more_send_once(self):
+    def test_start_up_recovery_is_disabled(self):
         body = method(self.source, "recoverNoReply")
-        self.assertIn('"recovered_080_" + hash', body)
-        self.assertNotIn('getBoolean("resent_" + hash', body)
-        self.assertIn('"recovered_080_" + job.hash', method(self.source, "resendOnce"))
+        self.assertNotIn('"recovered_080_" + hash', body)
+        self.assertNotIn("DocumentsContract.deleteDocument", body)
 
 
 class DeepSeekNoReviewTapTest(unittest.TestCase):
