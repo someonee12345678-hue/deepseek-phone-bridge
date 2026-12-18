@@ -358,13 +358,10 @@ public class MainActivity extends Activity {
     private static final long QWEN_MODEL_LIST_TIMEOUT_MS = 8000;
     private static final long SUBMIT_VERIFY_POLL_MS = 500;
     private static final long SUBMIT_VERIFY_TIMEOUT_MS = 10000;
-    // Held requests retry by themselves: after 1, 3 and 10 minutes. Then they stay held and the
-    // reason is written next to the reply as <name>_<hash8>.failed, so the bridge reports it on GitHub.
-    private static final long[] AUTO_RETRY_DELAYS_MS = {60_000L, 180_000L, 600_000L};
-    // After the quick retries, keep trying by itself every 30 minutes for about a day (no taps needed);
-    // the first time, the failure is also reported to GitHub through a .failed file.
-    private static final long SLOW_RETRY_MS = 30 * 60_000L;
-    private static final int SLOW_RETRY_LIMIT = 48;
+    // No automatic re-send (17 Dec 2026). A held request is reported once, as <name>_<hash8>.failed
+    // next to the reply, and then waits for Micah. Until today it retried after 1, 3 and 10 minutes
+    // and then every 30 minutes up to 48 more times: up to 52 sends from a single job, none of them
+    // counted by the bridge's pacing. That is what got the DeepSeek account suspended.
     private static final String PROVIDER_CLAUDE = "Claude";
     // Qwen (Alibaba) web chat, added 9 Dec 2026 at Micah's request for Qwen4 coding work.
     // Google sign-in does not work inside an app's WebView, so the hint asks for email sign-in.
@@ -2415,20 +2412,9 @@ public class MainActivity extends Activity {
          * comes here: it pauses the chatbot instead (AGENTS.md rules 3 and 4).
          */
         void resendOnce(WatchService.Job job, String reason) {
-            SharedPreferences prefs = preferences();
-            if (prefs.getBoolean("resent_" + job.hash, false)) {
-                prefs.edit().putBoolean("recovered_080_" + job.hash, true).apply();
-                stopJob(job, reason + " It was already sent a second time, so it is stopped.");
-                return;
-            }
-            prefs.edit().putBoolean("resent_" + job.hash, true)
-                    .putLong("retry_at_" + job.hash, System.currentTimeMillis())
-                    .putString("state_" + job.hash, "retry_wait").commit();
-            busy = false;
-            active = null;
-            pendingFresh = null;
-            handler.removeCallbacks(replyTick);
-            status(reason + " Sending it once more in a new chat after the pacing gap.");
+            // No automatic second send (17 Dec 2026). Until today a stalled job was sent again by
+            // itself. The job is now stopped and reported; Micah decides whether it goes again.
+            stopJob(job, reason + " It was not sent again; this app never re-sends by itself.");
         }
 
         void holdForRetry(WatchService.Job job, String reason) {
@@ -2440,35 +2426,21 @@ public class MainActivity extends Activity {
             int tries = prefs.getInt("retries_" + job.hash, 0);
             busy = false; active = null;
             handler.removeCallbacks(replyTick);
-            if (tries < AUTO_RETRY_DELAYS_MS.length) {
-                long delay = AUTO_RETRY_DELAYS_MS[tries];
-                prefs.edit().putInt("retries_" + job.hash, tries + 1)
-                        .putLong("retry_at_" + job.hash, System.currentTimeMillis() + delay)
-                        .putString("state_" + job.hash, "retry_wait").apply();
-                status(reason + " Trying again by itself in " + (delay / 60000) + " min (attempt "
-                        + (tries + 2) + " of " + (AUTO_RETRY_DELAYS_MS.length + 1) + ").");
-            } else if (tries < AUTO_RETRY_DELAYS_MS.length + SLOW_RETRY_LIMIT) {
-                // First report, or the reason changed since (0.6.0): 0.5.9's new hold reasons never
-                // reached GitHub for #84-#88 because they had passed the first report already.
-                if (tries == AUTO_RETRY_DELAYS_MS.length
-                        || !reason.equals(prefs.getString("failed_reason_" + job.hash, ""))) {
-                    String base = job.name.replaceFirst("(?i)\\.txt$", "");
-                    try {
-                        writeAtomically(outputTree, base + "_" + job.hash.substring(0, 8) + ".failed",
-                                "failed after " + (tries + 1) + " attempts on " + provider + ": " + reason + "\n");
-                        prefs.edit().putString("failed_reason_" + job.hash, reason).apply();
-                    } catch (Exception ignored) {
-                        // The health bar and status line still show the problem on the phone.
-                    }
+            // Report once, then hold. The reason is re-reported if it changed (0.6.0): 0.5.9's new
+            // hold reasons never reached GitHub for #84-#88 because they had passed the first report.
+            if (!reason.equals(prefs.getString("failed_reason_" + job.hash, ""))) {
+                String base = job.name.replaceFirst("(?i)\\.txt$", "");
+                try {
+                    writeAtomically(outputTree, base + "_" + job.hash.substring(0, 8) + ".failed",
+                            "held after " + (tries + 1) + " attempt(s) on " + provider + ": " + reason + "\n");
+                    prefs.edit().putString("failed_reason_" + job.hash, reason).apply();
+                } catch (Exception ignored) {
+                    // The health bar and status line still show the problem on the phone.
                 }
-                prefs.edit().putInt("retries_" + job.hash, tries + 1)
-                        .putLong("retry_at_" + job.hash, System.currentTimeMillis() + SLOW_RETRY_MS)
-                        .putString("state_" + job.hash, "retry_wait").apply();
-                status(reason + " Reported to GitHub; still trying by itself every 30 min.");
-            } else {
-                mark(job.hash, "uncertain");
-                status(reason + " Gave up after about a day of automatic retries.");
             }
+            prefs.edit().putInt("retries_" + job.hash, tries + 1).apply();
+            mark(job.hash, "uncertain");
+            status(reason + " Reported and held; this app never sends a job again by itself.");
         }
 
         void holdUncertain(String message) {
@@ -2660,42 +2632,14 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Requests an older version stopped for good because no finished reply came (0.7.8 and before; #150
-     * and #151 on 17 Dec 2026) get the same one extra send that ChatSlot.resendOnce gives now. Their
-     * .failed note is removed so a later outcome is reported fresh. Any other stop stays stopped.
+     * Was: give every job an older version stopped for no-reply one more send at start-up. Disabled on
+     * 17 Dec 2026 after the DeepSeek suspension. No job is ever re-sent without Micah asking.
      */
     private int recoverNoReply() {
-        if (outputTree == null) return 0;
-        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        java.util.Map<String, Uri> files;
-        try { files = HealthReader.listFiles(getContentResolver(), outputTree); }
-        catch (Exception e) { return 0; }
-        SharedPreferences.Editor edit = prefs.edit();
-        int count = 0;
-        long now = System.currentTimeMillis();
-        for (java.util.Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
-            String key = entry.getKey();
-            if (!key.startsWith("state_") || !"blocked".equals(entry.getValue())) continue;
-            String hash = key.substring("state_".length());
-            // 0.8.0: a no-reply stop from an older version may have happened while the page was off screen
-            // (#151, twice on 17 Dec 2026), so each such job gets one more send, once.
-            if (hash.length() < 8 || prefs.getBoolean("recovered_080_" + hash, false) || isRunningNow(hash)) continue;
-            String suffix = "_" + hash.substring(0, 8) + ".failed";
-            for (java.util.Map.Entry<String, Uri> file : files.entrySet()) {
-                if (!file.getKey().endsWith(suffix)) continue;
-                String note;
-                try { note = HealthReader.readNamed(getContentResolver(), outputTree.toString(), file.getKey()); }
-                catch (Exception e) { break; }
-                if (!noReplyReason(note)) break;
-                try { DocumentsContract.deleteDocument(getContentResolver(), file.getValue()); } catch (Exception ignored) {}
-                edit.putBoolean("resent_" + hash, true).putBoolean("recovered_080_" + hash, true)
-                        .putString(key, "retry_wait").putLong("retry_at_" + hash, now);
-                count++;
-                break;
-            }
-        }
-        if (count > 0) edit.apply();
-        return count;
+        // Disabled 17 Dec 2026. This swept every previously blocked job at start-up and set them all
+        // to retry_wait at once, so launching the app could fire a backlog in one go. Nothing is
+        // re-queued automatically any more: a stopped job stays stopped until Micah runs it again.
+        return 0;
     }
 
     private boolean isRunningNow(String hash) {
