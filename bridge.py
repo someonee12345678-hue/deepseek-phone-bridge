@@ -57,7 +57,9 @@ MAX_FILES_BYTES = 48_000
 MAX_FILES = 32
 POLL_SECONDS_DEFAULT = 20
 POLL_BACKOFF_MAX_SECONDS = 300
-PACING_LIMITS = {"min_gap_minutes": (5, 1, 120), "per_hour": (6, 1, 30), "per_day": (30, 1, 200)}
+# Slower after the 17 Dec 2026 suspension (Micah: "pace yourself go slow"). One budget now covers
+# every sender, so these are the real ceiling, not a per-path one.
+PACING_LIMITS = {"min_gap_minutes": (15, 1, 120), "per_hour": (3, 1, 30), "per_day": (12, 1, 200)}
 HANDOFF_INTERVAL_SECONDS = PACING_LIMITS["min_gap_minutes"][0] * 60
 CHAT_PROVIDERS = ("Claude", "DeepSeek", "Qwen")
 DEEPSEEK_RESUME_AT = 1798154040  # 24 Dec 2026, 15:14 Vancouver (23:14 UTC). The account was
@@ -286,6 +288,83 @@ def pacing_window(provider, sends, settings, warnings, now, zone):
     return count, cap, next_at
 
 
+LEASE_SECONDS = 20 * 60
+
+
+def lease_path(folder: Path, provider: str) -> Path:
+    return folder / f"chat-lease-{provider.lower()}.json"
+
+
+def take_lease(folder: Path, provider: str, number: int, now: float) -> bool:
+    """One send in flight per chatbot, whoever asks for it.
+
+    The lease is a file in the shared folder, so it binds every sender that can reach the folder,
+    not just this process: the bridge, the phone app, and anything else dropped in there. Created
+    with O_EXCL so two writers cannot both win. A job that already holds it may carry on.
+
+    Inputs: the shared folder, provider name, issue number, now. Outputs: True when this job holds
+    the lease. Errors: none; any failure returns False, which only delays a send.
+    """
+    path = lease_path(folder, provider)
+    record = {"schema": 1, "issue": number, "taken_at": now, "expires_at": now + LEASE_SECONDS}
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        try:
+            held = json.loads(path.read_text(encoding="utf-8"))
+            if held.get("issue") == number:
+                return True
+            if float(held.get("expires_at", 0)) > now:
+                return False
+        except (OSError, ValueError, TypeError):
+            return False
+        # The holder is past its expiry, so it is gone or stuck. Taking over is safe: the pacing
+        # gap still stands between this send and the last one.
+        try:
+            atomic_json(path, record)
+        except OSError:
+            return False
+        return True
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(record, handle)
+    except OSError:
+        path.unlink(missing_ok=True)
+        return False
+    return True
+
+
+def drop_lease(folder: Path, provider: str, number: int) -> None:
+    """Release the lease, but only if this job is the one holding it."""
+    path = lease_path(folder, provider)
+    try:
+        held = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return
+    if held.get("issue") == number:
+        path.unlink(missing_ok=True)
+
+
+MERGE_WINDOW_SECONDS = 120
+
+
+def merge_sends(*lists):
+    """One send list from every sender, with near-simultaneous entries counted once.
+
+    Inputs: any number of lists of epoch seconds. Outputs: one sorted list where entries within
+    MERGE_WINDOW_SECONDS of the previous kept entry are treated as the same send. Errors: none.
+    """
+    times = sorted(t for one in lists for t in one)
+    merged = []
+    for t in times:
+        if not merged or t - merged[-1] > MERGE_WINDOW_SECONDS:
+            merged.append(t)
+    return merged
+
+
 def chat_pacing(folder, state, provider, now):
     zone = pacing_zone()
     path = folder / f"chat-pacing-{provider.lower()}.json"
@@ -317,16 +396,16 @@ def chat_pacing(folder, state, provider, now):
             raise ValueError("invalid send time")
     except (TypeError, ValueError, KeyError) as exc:
         raise BridgeError(f"Could not read {provider} pacing state") from exc
-    # Phone sends and bridge releases can refer to the same job. Apply both
-    # windows independently instead of counting that job twice.
+    # One budget for every sender (17 Dec 2026). Two independent windows gave each list its own
+    # full allowance -- twice the real cap -- and the second pacing_window call overwrote count and
+    # cap, so the bar reported one list while both were sending. Merge instead: a phone send and the
+    # bridge release of the same job land within MERGE_WINDOW_SECONDS, so collapse those to one event.
     handoffs = state.get("handoff_history", {}).get(provider)
     if handoffs is None:
         last = state.get("last_handoff_at", {}).get(provider)
         handoffs = [] if last is None else [last]
-    count, cap, next_at = pacing_window(provider, handoffs, settings, warnings, now, zone)
-    if phone is not None:
-        count, cap, phone_next = pacing_window(provider, phone_sends, settings, warnings, now, zone)
-        next_at = max(next_at, phone_next)
+    merged = merge_sends(handoffs, phone_sends if phone is not None else [])
+    count, cap, next_at = pacing_window(provider, merged, settings, warnings, now, zone)
     clock = datetime.fromtimestamp(next_at, zone).strftime("%H:%M")
     text = f"{provider} {count}/{cap} today"
     if warning:
@@ -1207,6 +1286,9 @@ def process_issue(issue: dict[str, Any], repo: str, owner: str, input_dir: Path,
         if pacing["next_at"] > now:
             report_pacing_wait(repo, number, provider, state, state_path, clock)
             return
+        # One in flight per chatbot, across every sender (17 Dec 2026).
+        if not take_lease(input_dir, provider, number, now):
+            return
         # Persist the reservation before making the file visible to the phone.
         state.setdefault("handoff_history", {})[provider] = [t for t in handoffs if t > now - 172800] + [now]
         atomic_json(state_path, state)
@@ -1361,6 +1443,7 @@ def reask_after_rejected_reply(repo: str, number: int, job: dict, state: dict, s
     input_name = job.get("input")
     if input_name:
         (input_dir / input_name).unlink(missing_ok=True)
+    drop_lease(input_dir, job.get("provider", "DeepSeek"), number)
     job["reasks"] = reasks + 1
     job["reask_note"] = (
         f"YOUR PREVIOUS REPLY COULD NOT BE APPLIED (try {reasks + 2} of {MAX_REASKS + 1}): "
