@@ -132,7 +132,14 @@ class LoadTests(unittest.TestCase):
         self.assertIn("2 code blocks (python, python)", note)
         self.assertIn("1 FILE: line,", note)
         self.assertIn("0 SEARCH lines", note)
-        self.assertIn("Here are both files.", note)
+        self.assertNotIn("Here are both files.", note)
+        self.assertNotIn("It looks like other copied text", note)
+
+    def test_the_note_never_quotes_copied_text(self):
+        note = patch_apply.describe_reply("Home Trust Secured Visa")
+        self.assertNotIn("Home Trust", note)
+        self.assertIn("23 characters, 0 code blocks", note)
+        self.assertIn("other copied text, not a code answer", note)
 
 
 class QwenJobTests(unittest.TestCase):
@@ -208,7 +215,7 @@ class QwenJobTests(unittest.TestCase):
             stage, message = reports[-1]
             self.assertEqual(stage, "reasked-1")
             self.assertIn("What the reply held: 23 characters, 0 code blocks", message)
-            self.assertIn("I can't help with that.", message)
+            self.assertNotIn("I can't help with that.", message)  # never quoted on a public page
             self.assertNotIn("What the reply held", state["jobs"]["147"]["reask_note"])
             self.assertIn("each in its own code block", state["jobs"]["147"]["reask_note"])
 

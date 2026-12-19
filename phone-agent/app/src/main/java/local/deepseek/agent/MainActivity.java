@@ -430,9 +430,16 @@ public class MainActivity extends Activity {
 
     /** The chatbots the watcher serves, first chatbot first: "DeepSeek" or "DeepSeek,Qwen". */
     static String activeProviders(SharedPreferences prefs) {
-        String first = prefs.getString("chatbot_provider", PROVIDER_DEEPSEEK);
-        if (!isProvider(first)) first = PROVIDER_DEEPSEEK;
+        boolean held = ChatPolicy.deepSeekHeld(System.currentTimeMillis());
+        String first = prefs.getString("chatbot_provider", held ? PROVIDER_QWEN : PROVIDER_DEEPSEEK);
+        if (!isProvider(first)) first = held ? PROVIDER_QWEN : PROVIDER_DEEPSEEK;
         String second = prefs.getString("chatbot_provider_2", "");
+        if (held) {
+            // 19 Dec 2026: Micah saw the DeepSeek page running while DeepSeek is off. While the hold stands the
+            // DeepSeek page is never opened: Qwen takes its place as the first chatbot and DeepSeek never runs second.
+            if (PROVIDER_DEEPSEEK.equals(first)) first = PROVIDER_QWEN;
+            if (PROVIDER_DEEPSEEK.equals(second)) second = "";
+        }
         return !isProvider(second) || second.equals(first) ? first : first + "," + second;
     }
 
@@ -645,6 +652,10 @@ public class MainActivity extends Activity {
             .setTitle("Choose chatbot")
             .setSingleChoiceItems(PROVIDERS, selected, (dialog, which) -> {
                 String chosen = PROVIDERS[which];
+                if (PROVIDER_DEEPSEEK.equals(chosen) && ChatPolicy.deepSeekHeld(System.currentTimeMillis())) {
+                    Toast.makeText(this, "DeepSeek is off until you turn it back on.", Toast.LENGTH_LONG).show();
+                    return;
+                }
                 SharedPreferences.Editor edit = getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                         .putString("chatbot_provider", chosen);
                 if (slots.size() > 1 && slots.get(1).provider.equals(chosen)) {
@@ -668,7 +679,10 @@ public class MainActivity extends Activity {
         // watching (9 Dec 2026). Removing a chatbot mid-request sends that request again later.
         List<String> options = new ArrayList<>();
         options.add("Off");
-        for (String provider : PROVIDERS) if (!provider.equals(slots.get(0).provider)) options.add(provider);
+        boolean held = ChatPolicy.deepSeekHeld(System.currentTimeMillis());
+        for (String provider : PROVIDERS) {
+            if (!provider.equals(slots.get(0).provider) && !(held && PROVIDER_DEEPSEEK.equals(provider))) options.add(provider);
+        }
         String current = slots.size() > 1 ? slots.get(1).provider : "Off";
         String[] items = options.toArray(new String[0]);
         int selected = Math.max(0, options.indexOf(current));
@@ -836,6 +850,8 @@ public class MainActivity extends Activity {
         int stableTicks = 0;
         int responseTicks = 0;
         int hiddenTicks = 0;
+        /** The job whose handoff was last copied; Paste reply works only for it. */
+        WatchService.Job copiedJob;
         long jobStartedAt = 0;
         int userMessagesBeforeSend = 0;
         boolean sendAttempted;
@@ -867,8 +883,8 @@ public class MainActivity extends Activity {
         String summary() {
             if (sitePaused()) return "";
             if (waitingForPaste()) return "handoff ready for you to paste in Qwen";
-            if (PROVIDER_DEEPSEEK.equals(provider) && System.currentTimeMillis() < ChatPolicy.DEEPSEEK_RESUME_AT)
-                return "suspended until 24 Dec 2026, 15:14 Vancouver time";
+            if (PROVIDER_DEEPSEEK.equals(provider) && ChatPolicy.deepSeekHeld(System.currentTimeMillis()))
+                return "off until you turn it back on";
             if (busy && active != null) return "working on " + active.name;
             if (web == null || !pageReady) return "page loading";
             return running ? "ready, waiting for a prompt" : "ready (watching paused)";
@@ -1143,14 +1159,19 @@ public class MainActivity extends Activity {
                             + job.name + " · " + job.prompt.length() + " characters\n\n" + preview)
                     .setPositiveButton("Open Qwen", null)
                     .setNeutralButton("Copy", null)
-                    .setNegativeButton("Paste reply", null)
                     .setOnCancelListener(d -> { if (pasteDialog == d) pasteDialog = null; })
                     .create();
+            // 19 Dec 2026: on #176 a card name from the clipboard was saved as Qwen's reply 5 seconds after the
+            // handoff popped up, from a tap on Paste reply where Cancel usually sits. Paste reply now shows only
+            // once this handoff has been copied (Open Qwen or Copy), so the dialog that pops up by itself has none.
+            boolean canPaste = copiedJob == job;
+            if (canPaste) dialog.setButton(AlertDialog.BUTTON_NEGATIVE, "Paste reply",
+                    (android.content.DialogInterface.OnClickListener) null);
             dialog.setOnShowListener(d -> {
                 // Copy leaves the dialog open; the other two close it themselves.
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> openQwenForPaste(job));
                 dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> copyHandoff(job));
-                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> pasteReply(job));
+                if (canPaste) dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> pasteReply(job));
             });
             pasteDialog = dialog;
             dialog.show();
@@ -1166,6 +1187,7 @@ public class MainActivity extends Activity {
                 return false;
             }
             clipboard.setPrimaryClip(ClipData.newPlainText("Qwen handoff", job.prompt));
+            copiedJob = job;
             Toast.makeText(MainActivity.this, "Copied " + job.prompt.length() + " characters.", Toast.LENGTH_SHORT).show();
             return true;
         }
@@ -1194,6 +1216,11 @@ public class MainActivity extends Activity {
 
         void pasteReply(WatchService.Job job) {
             if (active != job || !busy) return;
+            if (copiedJob != job) {
+                // Only a tap after this handoff was copied may read the clipboard.
+                Toast.makeText(MainActivity.this, "Tap Open Qwen first, then paste Qwen's answer here.", Toast.LENGTH_LONG).show();
+                return;
+            }
             ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
             String text = "";
             ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();

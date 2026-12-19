@@ -383,8 +383,10 @@ def reply_format(response: str, allowed: list[str] | None = None) -> str:
 def describe_reply(response: str, max_lines: int = 15, max_chars: int = 1200) -> str:
     """Say what a reply that could not be applied held, so a person can see it on the issue.
 
-    Inputs: the reply text. Outputs: a short Markdown note: size, code blocks and their labels,
-    FILE: and SEARCH lines, and the reply's first lines. Errors: none.
+    Inputs: the reply text. Outputs: a short note: size, code blocks and their labels, FILE: and
+    SEARCH lines. Errors: none. The note never quotes the reply: issues are public, and a paste can be
+    whatever was on the phone's clipboard (19 Dec 2026: a card name was posted on #176).
+    max_lines and max_chars are kept for callers and no longer used.
     """
     text = response.replace("\r\n", "\n")
     try:
@@ -397,10 +399,12 @@ def describe_reply(response: str, max_lines: int = 15, max_chars: int = 1200) ->
         block_note = str(exc).removeprefix("Whole file: ")
     file_lines = sum(1 for line in text.split("\n") if FILE_LINE_RE.match(line))
     search_lines = sum(1 for line in text.split("\n") if line.strip() == SEARCH_MARK)
-    head = "\n".join(text.strip("\n").split("\n")[:max_lines])[:max_chars].replace("~~~~", "~~~ ~")
+    diff = looks_like_diff(text)
+    plain = not (file_lines or search_lines or diff or "```" in text or "~~~" in text)
     return (f"What the reply held: {len(text):,} characters, {block_note}, {file_lines} FILE: "
             f"line{'s' if file_lines != 1 else ''}, {search_lines} SEARCH line{'s' if search_lines != 1 else ''}"
-            f"{', a diff' if looks_like_diff(text) else ''}. It starts:\n\n~~~~text\n{head}\n~~~~")
+            f"{', a diff' if diff else ''}."
+            + (" It looks like other copied text, not a code answer, so it isn't shown here." if plain else ""))
 
 
 def git_file_reader(repo: Path, rev: str):

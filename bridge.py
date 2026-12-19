@@ -70,7 +70,9 @@ CHAT_PROVIDERS = ("Claude", "DeepSeek", "Qwen")
 # suspension, limit, CAPTCHA or "unusual activity" notice stops the lane and only the Owner
 # restarts it. To reinstate a hold, set this to an epoch in seconds and raise the app's copy in
 # ChatPolicy.DEEPSEEK_RESUME_AT to the same instant in milliseconds; a test enforces that pairing.
-DEEPSEEK_RESUME_AT = 0
+# 19 Dec 2026: held again until the Owner turns DeepSeek back on (his rule, 18 Dec: no DeepSeek until the
+# fix is built and tested). 4102444800 is 1 Jan 2100 UTC, meaning "until changed".
+DEEPSEEK_RESUME_AT = 4102444800
 # Heartbeat for the Folder Agent's red / amber / green bar (5 Dec 2026). Written into the shared
 # folder after every GitHub check. It is not a .txt file, so the app never takes it as a prompt.
 STATUS_FILE = "bridge-status.json"
