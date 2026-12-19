@@ -241,5 +241,43 @@ class DeepSeekHoldTest(unittest.TestCase):
         self.assertIn('"DeepSeek".equals(provider) ? Math.max(now, DEEPSEEK_RESUME_AT) : now', policy)
 
 
+class DeepSeekOffAndPasteTapTest(unittest.TestCase):
+    """19 Dec 2026: Micah saw DeepSeek running while it is off, and a card name from his clipboard was
+    saved as Qwen's reply 5 seconds after a handoff popped up."""
+    source = MAIN.read_text(encoding="utf-8")
+    policy = (MAIN.parent / "ChatPolicy.java").read_text(encoding="utf-8")
+
+    def test_deepseek_page_is_never_opened_while_held(self):
+        body = method(self.source, "activeProviders")
+        self.assertIn("ChatPolicy.deepSeekHeld(", body)
+        self.assertIn("if (PROVIDER_DEEPSEEK.equals(first)) first = PROVIDER_QWEN;", body)
+        self.assertIn('if (PROVIDER_DEEPSEEK.equals(second)) second = "";', body)
+        self.assertIn("held ? PROVIDER_QWEN : PROVIDER_DEEPSEEK", body)
+
+    def test_deepseek_cannot_be_picked_while_held(self):
+        self.assertIn("DeepSeek is off until you turn it back on.", method(self.source, "chooseProvider"))
+        self.assertIn("!(held && PROVIDER_DEEPSEEK.equals(provider))", method(self.source, "chooseSecond"))
+
+    def test_hold_lasts_until_the_owner_changes_it(self):
+        self.assertIn("DEEPSEEK_RESUME_AT = 4102444800000L;", self.policy)
+        bridge = (Path(__file__).resolve().parent / "bridge.py").read_text(encoding="utf-8")
+        self.assertRegex(bridge, r"(?m)^DEEPSEEK_RESUME_AT = 4102444800$")
+
+    def test_popup_has_no_paste_reply_until_the_handoff_is_copied(self):
+        body = method(self.source, "showQwenHandoff")
+        self.assertNotIn('.setNegativeButton("Paste reply"', body)
+        self.assertIn("boolean canPaste = copiedJob == job;", body)
+        self.assertIn('if (canPaste) dialog.setButton(AlertDialog.BUTTON_NEGATIVE, "Paste reply"', body)
+        self.assertIn("copiedJob = job;", method(self.source, "copyHandoff"))
+
+    def test_paste_reply_reads_the_clipboard_only_after_a_copy(self):
+        body = method(self.source, "pasteReply")
+        self.assertLess(body.index("if (copiedJob != job)"), body.index("getPrimaryClip()"))
+
+    def test_only_paste_reply_reads_the_clipboard(self):
+        self.assertEqual(self.source.count("getPrimaryClip()"), 1)
+        self.assertIn("getPrimaryClip()", method(self.source, "pasteReply"))
+
+
 if __name__ == "__main__":
     unittest.main()
